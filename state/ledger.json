@@ -1224,6 +1224,23 @@
       ],
       "registeredAt": "2026-12-23T05:20:18.446Z",
       "nodeId": "R_kgDOWdYDmg"
+    },
+    "restart-now": {
+      "entrySlug": "cccscccc__antigravity-restart-now",
+      "canonicalName": "restart-now",
+      "repositoryId": 1496102688,
+      "ownerId": 115350500,
+      "repoFullName": "cccscccc/antigravity-restart-now",
+      "pluginRoot": ".",
+      "status": "active",
+      "claimedSkills": [
+        "restart"
+      ],
+      "claimedAgents": [],
+      "claimedMcpServers": [
+        "restart-now_restart-now"
+      ],
+      "registeredAt": "2026-12-27T13:01:36.787Z"
     }
   }
 }
