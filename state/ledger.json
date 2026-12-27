@@ -1241,6 +1241,23 @@
         "restart-now_restart-now"
       ],
       "registeredAt": "2026-12-27T13:01:36.787Z"
+    },
+    "agy-bili": {
+      "entrySlug": "hfzl4444__agy-bili",
+      "canonicalName": "agy-bili",
+      "repositoryId": 1513175253,
+      "ownerId": 364318220,
+      "repoFullName": "HFZL4444/agy-bili",
+      "pluginRoot": ".",
+      "status": "active",
+      "claimedSkills": [
+        "agy-bili"
+      ],
+      "claimedAgents": [],
+      "claimedMcpServers": [
+        "agy-bili_agy-bili"
+      ],
+      "registeredAt": "2026-12-27T13:01:53.047Z"
     }
   }
 }
