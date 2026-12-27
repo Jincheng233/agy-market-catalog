@@ -849,7 +849,8 @@
       "claimedSkills": [],
       "claimedAgents": [],
       "claimedMcpServers": [],
-      "registeredAt": "2026-12-05T15:04:32.050Z"
+      "registeredAt": "2026-12-05T15:04:32.050Z",
+      "nodeId": "R_kgDOWGoRdA"
     },
     "agy-computer-use": {
       "entrySlug": "luistheabysswalker__agy-computer-use",
@@ -1203,9 +1204,9 @@
       "claimedMcpServers": [],
       "registeredAt": "2026-12-23T05:20:06.609Z",
       "nodeId": "R_kgDOWajavw",
-      "missCount": 6,
+      "missCount": 7,
       "firstMissedAt": "2026-12-26T16:08:52.217Z",
-      "lastCheckedAt": "2026-12-27T12:59:44.090Z"
+      "lastCheckedAt": "2026-12-27T17:58:35.193Z"
     },
     "ssh-vault": {
       "entrySlug": "iilloo__antigravity-ssh-vault",
@@ -1240,7 +1241,8 @@
       "claimedMcpServers": [
         "restart-now_restart-now"
       ],
-      "registeredAt": "2026-12-27T13:01:36.787Z"
+      "registeredAt": "2026-12-27T13:01:36.787Z",
+      "nodeId": "R_kgDOWSy3IA"
     },
     "agy-bili": {
       "entrySlug": "hfzl4444__agy-bili",
@@ -1257,7 +1259,8 @@
       "claimedMcpServers": [
         "agy-bili_agy-bili"
       ],
-      "registeredAt": "2026-12-27T13:01:53.047Z"
+      "registeredAt": "2026-12-27T13:01:53.047Z",
+      "nodeId": "R_kgDOWjE41Q"
     }
   }
 }
