@@ -2131,9 +2131,9 @@ test('inferPluginTaxonomy classifies unknown community plugins via multi-signal 
 
   // Curated --plugin subpath variant still inherits exact curated override
   const clamshellSubpath = inferPluginTaxonomy({
-    id: 'eatingdream-antigravity-plugins__mac-clamshell-mcp--plugin',
-    canonicalName: 'mac-clamshell-mcp',
-    displayName: 'Mac Clamshell MCP',
+    id: 'eatingdream-antigravity-plugins__clam-guard--plugin',
+    canonicalName: 'clam-guard',
+    displayName: 'Clam Guard',
     description: 'Native Rust macOS clamshell performance throttling and thermal guard.',
     capabilities: { badges: ['mcp-stdio'] },
   });

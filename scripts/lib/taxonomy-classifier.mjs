@@ -41,7 +41,7 @@ export const CURATED_TAXONOMY_OVERRIDES = Object.freeze({
     categories: Object.freeze(['context-cache', 'monitoring-quota']),
     tags: Object.freeze(['context-radar', 'cache', 'compact', 'mcp']),
   }),
-  'eatingdream-antigravity-plugins__mac-clamshell-mcp': Object.freeze({
+  'eatingdream-antigravity-plugins__clam-guard': Object.freeze({
     categories: Object.freeze(['mcp-integrations']),
     tags: Object.freeze(['macos', 'hardware', 'thermal', 'mcp']),
   }),
