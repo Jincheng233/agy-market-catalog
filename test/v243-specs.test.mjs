@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import { evaluateSubmission } from '../scripts/check-submission.mjs';
 import {
+  CURRENT_VALIDATOR_VERSION,
   VALIDATED_CODE_SEARCH_QUERIES,
   validateCodeSearchQuery,
 } from '../scripts/lib/adaptive-discovery.mjs';
@@ -32,15 +33,21 @@ import {
   inspectTarGzStream,
 } from '../scripts/lib/tar-stream.mjs';
 import { inferPluginTaxonomy } from '../scripts/lib/taxonomy-classifier.mjs';
-import { scanPluginCapabilities } from '../scripts/scan-capabilities.mjs';
+import {
+  CANONICAL_REVIEW_REASON_ORDER,
+  scanPluginCapabilities,
+} from '../scripts/scan-capabilities.mjs';
 import {
   extractOfficialMarketplaceSlugs,
   replaceOfficialSlugsInConstants,
   syncOfficialSlugs,
 } from '../scripts/sync-official-slugs.mjs';
 import {
+  CURRENT_CAPABILITY_SCHEMA_VERSION,
   evaluateRepoSyncUpdate,
   hasCapabilityExpansion,
+  parseSyncCliArgs,
+  syncAllRegisteredReleases,
 } from '../scripts/sync-releases.mjs';
 import { validateSingleEntryFile } from '../scripts/validate-entries.mjs';
 import {
@@ -483,7 +490,7 @@ test('Agent Plugins 1.0.0 / 1.1.0: portable mcp.json + com.google.antigravity/mc
     'Stop',
     'UserPromptSubmit',
   ]);
-  assert.deepEqual(inspected.capabilities.reviewReasons, ['mcp-variables']);
+  assert.deepEqual(inspected.capabilities.reviewReasons, ['mcp-variables', 'local-hooks']);
   // Agent Plugins $schema ignores plugin.json.skills
   assert.deepEqual(
     inspected.components.claimedSkills.map((s) => s.dir),
@@ -1028,4 +1035,356 @@ test('sync-releases hasCapabilityExpansion excludes native-theme so ownership tr
   assert.equal(out.ledgerRecord.ownerId, 202);
   assert.equal(out.lockRecord.latest, '1.1.0');
   assert.ok(out.lockRecord.versions['1.1.0'].capabilities.badges.includes('native-theme'));
+  assert.equal(out.lockRecord.versions['1.1.0'].capabilitySchemaVersion, CURRENT_CAPABILITY_SCHEMA_VERSION);
+});
+
+// ============================================================================
+// 5. local-hooks Review Reason, Capability Backfill, Validator v4 & Workflows
+// ============================================================================
+
+test('scan-capabilities emits local-hooks in canonical reviewReasons order when hooks are enabled, and skips disabled-only hook groups', () => {
+  assert.deepEqual(CANONICAL_REVIEW_REASON_ORDER, [
+    'mcp-variables',
+    'sidecar-permissions',
+    'sidecar-arguments',
+    'local-hooks',
+  ]);
+
+  const allReasons = scanPluginCapabilities(
+    new Map([
+      [
+        'mcp_config.json',
+        Buffer.from(
+          JSON.stringify({
+            mcpServers: {
+              api: {
+                command: 'node',
+                args: ['server.mjs'],
+                variables: [{ name: 'API_KEY', title: 'API Key' }],
+              },
+            },
+          }),
+        ),
+      ],
+      [
+        'sidecars/sched/sidecar.json',
+        Buffer.from(
+          JSON.stringify({
+            builtin: 'schedule',
+            args: ['0 9 * * 1', 'agentapi', 'new-conversation', 'Ping'],
+            arguments: [{ key: 'dir', description: 'Dir' }],
+            agent_permissions: { workspace_uris: ['${dir}'] },
+          }),
+        ),
+      ],
+      [
+        'hooks.json',
+        Buffer.from(
+          JSON.stringify({
+            guard: {
+              SessionStart: [{ command: 'node', args: ['guard.mjs'] }],
+            },
+          }),
+        ),
+      ],
+    ]),
+    { pluginName: 'full-review-demo' },
+  );
+  assert.deepEqual(allReasons.capabilities.reviewReasons, [
+    'mcp-variables',
+    'sidecar-permissions',
+    'sidecar-arguments',
+    'local-hooks',
+  ]);
+  assert.ok(allReasons.capabilities.badges.includes('lifecycle-hooks'));
+  assert.deepEqual(allReasons.capabilities.hookEvents, ['SessionStart']);
+
+  const disabledHooksOnly = scanPluginCapabilities(
+    new Map([
+      [
+        'hooks.json',
+        Buffer.from(
+          JSON.stringify({
+            disabledGroup: {
+              enabled: false,
+              PreToolUse: [{ command: 'node', args: ['noop.mjs'] }],
+            },
+          }),
+        ),
+      ],
+    ]),
+    { pluginName: 'disabled-hooks-demo' },
+  );
+  assert.deepEqual(disabledHooksOnly.capabilities.hookEvents, []);
+  assert.deepEqual(disabledHooksOnly.capabilities.reviewReasons, []);
+  assert.ok(!disabledHooksOnly.capabilities.badges.includes('lifecycle-hooks'));
+});
+
+test('sync-releases capability backfill refreshes locked version capabilities with strict sha256 immutability guard', async () => {
+  assert.equal(CURRENT_CAPABILITY_SCHEMA_VERSION, 2);
+  assert.deepEqual(parseSyncCliArgs(['--backfill-capabilities']), {
+    offline: false,
+    backfillCapabilities: true,
+  });
+  assert.deepEqual(parseSyncCliArgs([]), {
+    offline: false,
+    backfillCapabilities: false,
+  });
+
+  const v100Tar = createTarGzBuffer({
+    'aurora-theme-1.0.0/plugin.json': JSON.stringify({
+      $schema: 'https://antigravity.google/schemas/v1/plugin.json',
+      name: 'aurora-theme',
+      displayName: 'Aurora Theme',
+      version: '1.0.0',
+      description: 'Native theme with lifecycle hook for backfill testing.',
+    }),
+    'aurora-theme-1.0.0/themes/aurora-dark.json': JSON.stringify({
+      id: 'aurora-dark',
+      label: 'Aurora Dark',
+      mode: 'dark',
+      seeds: { background: '#0b1020', foreground: '#e2e8f0', primary: '#38bdf8', card: '#141b30' },
+      wallpapers: { home: { src: 'assets/bg.svg' } },
+    }),
+    'aurora-theme-1.0.0/assets/bg.svg': ANIMATED_CSS_SVG,
+    'aurora-theme-1.0.0/hooks.json': JSON.stringify({
+      hooks: {
+        SessionStart: [{ command: 'node', args: ['scripts/init.mjs'] }],
+      },
+    }),
+    'aurora-theme-1.0.0/scripts/init.mjs': 'process.exit(0);\n',
+  });
+  const validatedV100 = validatePluginTarball(v100Tar, { allowScopedName: false, fallbackVersion: 'v1.0.0' });
+
+  const mutatedTar = createTarGzBuffer({
+    'aurora-theme-1.0.0/plugin.json': JSON.stringify({
+      $schema: 'https://antigravity.google/schemas/v1/plugin.json',
+      name: 'aurora-theme',
+      displayName: 'Aurora Theme (Tampered)',
+      version: '1.0.0',
+      description: 'Tampered tarball bytes.',
+    }),
+    'aurora-theme-1.0.0/themes/aurora-dark.json': JSON.stringify({
+      id: 'aurora-dark',
+      label: 'Aurora Dark',
+      mode: 'dark',
+      seeds: { background: '#0b1020', foreground: '#e2e8f0', primary: '#38bdf8' },
+    }),
+  });
+
+  const baseLedger = {
+    entrySlug: 'alice__aurora-theme',
+    canonicalName: 'aurora-theme',
+    repositoryId: 6060,
+    ownerId: 606,
+    repoFullName: 'alice/aurora-theme',
+    pluginRoot: '.',
+    status: 'active',
+    nodeId: 'R_kgDOAurora6060',
+  };
+  const staleCapabilities = {
+    badges: ['lifecycle-hooks'],
+    rulesEstimatedTokens: 0,
+    mcpServers: [],
+    mcpRemoteDomains: [],
+    hookEvents: ['SessionStart'],
+    hostEnhancementKind: [],
+  };
+  const baseLock = {
+    latest: '1.0.0',
+    versions: {
+      '1.0.0': {
+        gitTag: 'v1.0.0',
+        commitSha: COMMIT_A,
+        tarballUrl: 'https://example.invalid/downloads/v1.0.0/aurora-theme.tar.gz',
+        sha256: validatedV100.sha256,
+        sizeBytes: v100Tar.length,
+        publishedAt: '2026-12-01T00:00:00Z',
+        manifest: validatedV100.manifest,
+        capabilities: staleCapabilities,
+      },
+    },
+  };
+  const repoObj = {
+    id: 6060,
+    full_name: 'alice/aurora-theme',
+    owner: { id: 606 },
+    archived: false,
+    disabled: false,
+    stargazers_count: 42,
+  };
+
+  // 1. Happy-path via evaluateRepoSyncUpdate: schemaVersion < 2 triggers capability refresh & stamps v2
+  const backfilled = evaluateRepoSyncUpdate({
+    ledgerRecord: baseLedger,
+    lockRecord: baseLock,
+    repoAtOldSlug: repoObj,
+    repoByNumericId: repoObj,
+    releases: [{ tagName: 'v1.0.0', commitSha: COMMIT_A, tarballUrl: baseLock.versions['1.0.0'].tarballUrl }],
+    tarballBuffersByTag: new Map([['v1.0.0', v100Tar]]),
+  });
+  assert.equal(backfilled.ledgerRecord.status, 'active');
+  assert.ok(backfilled.events.includes('BACKFILLED_CAPABILITIES:aurora-theme@1.0.0'));
+  const ver100 = backfilled.lockRecord.versions['1.0.0'];
+  assert.equal(ver100.capabilitySchemaVersion, CURRENT_CAPABILITY_SCHEMA_VERSION);
+  assert.ok(ver100.capabilities.badges.includes('native-theme'));
+  assert.ok(ver100.capabilities.badges.includes('lifecycle-hooks'));
+  assert.equal(ver100.capabilities.themesPreview.length, 1);
+  assert.equal(ver100.capabilities.themesPreview[0].hasWallpapers, true);
+  assert.deepEqual(ver100.capabilities.reviewReasons, ['local-hooks']);
+
+  // 2. Strict rejection: sha256 mismatch on already-locked version triggers TAG_MUTATION_BLOCKED even under --backfill-capabilities
+  const tampered = evaluateRepoSyncUpdate({
+    ledgerRecord: baseLedger,
+    lockRecord: baseLock,
+    repoAtOldSlug: repoObj,
+    repoByNumericId: repoObj,
+    releases: [{ tagName: 'v1.0.0', commitSha: COMMIT_A, tarballUrl: baseLock.versions['1.0.0'].tarballUrl }],
+    tarballBuffersByTag: new Map([['v1.0.0', mutatedTar]]),
+    backfillCapabilities: true,
+  });
+  assert.equal(tampered.ledgerRecord.status, 'TAG_MUTATION_BLOCKED');
+  assert.ok(tampered.events.includes('TAG_MUTATION_BLOCKED:aurora-theme@v1.0.0'));
+  assert.equal(tampered.lockRecord.versions['1.0.0'].capabilitySchemaVersion, undefined);
+  assert.deepEqual(tampered.lockRecord.versions['1.0.0'].capabilities, staleCapabilities);
+
+  // 3. End-to-end syncAllRegisteredReleases fetches tarball for locked latest version when backfill is needed
+  //    and skips downloading on the subsequent run once capabilitySchemaVersion === 2 (unless backfillCapabilities: true)
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'agy-backfill-sync-'));
+  try {
+    mkdirSync(join(tmpRoot, 'state'), { recursive: true });
+    writeFileSync(join(tmpRoot, 'state', 'ledger.json'), JSON.stringify({ schemaVersion: 1, entries: { 'aurora-theme': baseLedger } }, null, 2));
+    writeFileSync(join(tmpRoot, 'state', 'versions-lock.json'), JSON.stringify({ schemaVersion: 1, locks: { 'alice__aurora-theme': baseLock } }, null, 2));
+
+    let tarballDownloads = 0;
+    const mockFetch = async (url) => {
+      const s = String(url);
+      if (s === 'https://api.github.com/graphql') {
+        return new Response(
+          JSON.stringify({
+            data: {
+              byIdNodes: [
+                {
+                  id: 'R_kgDOAurora6060',
+                  databaseId: 6060,
+                  name: 'aurora-theme',
+                  nameWithOwner: 'alice/aurora-theme',
+                  url: 'https://github.com/alice/aurora-theme',
+                  isArchived: false,
+                  isDisabled: false,
+                  isTemplate: false,
+                  pushedAt: '2026-12-01T00:00:00Z',
+                  stargazerCount: 42,
+                  owner: { login: 'alice', databaseId: 606 },
+                  defaultBranchRef: { name: 'main', target: { oid: COMMIT_A, committedDate: '2026-12-01T00:00:00Z' } },
+                  releases: {
+                    nodes: [
+                      {
+                        tagName: 'v1.0.0',
+                        isDraft: false,
+                        isPrerelease: false,
+                        publishedAt: '2026-12-01T00:00:00Z',
+                        tagCommit: { oid: COMMIT_A, committedDate: '2026-12-01T00:00:00Z' },
+                        releaseAssets: {
+                          nodes: [
+                            {
+                              name: 'aurora-theme.tar.gz',
+                              downloadUrl: baseLock.versions['1.0.0'].tarballUrl,
+                              size: v100Tar.length,
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                  refs: { nodes: [{ name: 'v1.0.0', target: { oid: COMMIT_A, committedDate: '2026-12-01T00:00:00Z' } }] },
+                },
+              ],
+              slug_0: {
+                id: 'R_kgDOAurora6060',
+                databaseId: 6060,
+                name: 'aurora-theme',
+                nameWithOwner: 'alice/aurora-theme',
+                url: 'https://github.com/alice/aurora-theme',
+                isArchived: false,
+                isDisabled: false,
+                isTemplate: false,
+                pushedAt: '2026-12-01T00:00:00Z',
+                stargazerCount: 42,
+                owner: { login: 'alice', databaseId: 606 },
+                defaultBranchRef: { name: 'main', target: { oid: COMMIT_A, committedDate: '2026-12-01T00:00:00Z' } },
+                releases: { nodes: [] },
+                refs: { nodes: [] },
+              },
+              rateLimit: { cost: 1, remaining: 4999, resetAt: '2026-12-28T10:00:00Z' },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (s === baseLock.versions['1.0.0'].tarballUrl) {
+        tarballDownloads += 1;
+        return new Response(v100Tar, { status: 200 });
+      }
+      throw new Error(`Unexpected URL in backfill sync test: ${s}`);
+    };
+
+    // Run 1: auto-backfills because locked version has no capabilitySchemaVersion (< 2)
+    const run1 = await syncAllRegisteredReleases({
+      repoRoot: tmpRoot,
+      token: 'mock-tok',
+      useGraphql: true,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(tarballDownloads, 1);
+    assert.ok(run1.events.includes('BACKFILLED_CAPABILITIES:aurora-theme@1.0.0'));
+    const saved1 = JSON.parse(readFileSync(join(tmpRoot, 'state', 'versions-lock.json'), 'utf8'));
+    const savedVer1 = saved1.locks['alice__aurora-theme'].versions['1.0.0'];
+    assert.equal(savedVer1.capabilitySchemaVersion, CURRENT_CAPABILITY_SCHEMA_VERSION);
+    assert.ok(savedVer1.capabilities.badges.includes('native-theme'));
+    assert.deepEqual(savedVer1.capabilities.reviewReasons, ['local-hooks']);
+
+    // Run 2: already at schema v2 without --backfill-capabilities -> 0 tarball downloads
+    const run2 = await syncAllRegisteredReleases({
+      repoRoot: tmpRoot,
+      token: 'mock-tok',
+      useGraphql: true,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(tarballDownloads, 1);
+    assert.ok(!run2.events.includes('BACKFILLED_CAPABILITIES:aurora-theme@1.0.0'));
+
+    // Run 3: explicit backfillCapabilities: true forces re-download & re-validation even at schema v2
+    const run3 = await syncAllRegisteredReleases({
+      repoRoot: tmpRoot,
+      token: 'mock-tok',
+      useGraphql: true,
+      backfillCapabilities: true,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(tarballDownloads, 2);
+    assert.ok(run3.events.includes('BACKFILLED_CAPABILITIES:aurora-theme@1.0.0'));
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Adaptive discovery validator version is bumped to 4 and catalog CI workflows declare scripts trigger, backfill input, and weekly slug sync', () => {
+  assert.equal(CURRENT_VALIDATOR_VERSION, 4);
+
+  const syncWf = readFileSync(join(CATALOG_REPO_ROOT, '.github', 'workflows', 'sync-catalog.yml'), 'utf8');
+  assert.ok(syncWf.includes("- 'scripts/**'"), 'sync-catalog.yml push.paths must include scripts/**');
+  assert.ok(syncWf.includes('backfill_capabilities:'), 'sync-catalog.yml must declare backfill_capabilities workflow_dispatch input');
+  assert.ok(syncWf.includes('--backfill-capabilities'), 'sync-catalog.yml must pass --backfill-capabilities when enabled');
+
+  const slugsWf = readFileSync(join(CATALOG_REPO_ROOT, '.github', 'workflows', 'sync-official-slugs.yml'), 'utf8');
+  assert.ok(slugsWf.includes("cron: '15 3 * * 1'"), 'sync-official-slugs.yml must run weekly on Mondays at 03:15 UTC');
+  assert.ok(slugsWf.includes('workflow_dispatch:'), 'sync-official-slugs.yml must support workflow_dispatch');
+  assert.ok(slugsWf.includes('node scripts/sync-official-slugs.mjs --write'));
+  assert.ok(slugsWf.includes('npm test'));
+  assert.ok(slugsWf.includes('git diff --cached --quiet'));
+  assert.ok(slugsWf.includes('git add scripts/lib/constants.mjs'));
+  assert.ok(slugsWf.includes('group: catalog-state-publish'));
+  assert.ok(slugsWf.includes('cancel-in-progress: false'));
+  assert.ok(slugsWf.includes('timeout-minutes:'));
 });

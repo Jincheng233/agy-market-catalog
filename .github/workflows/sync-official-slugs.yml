@@ -1,0 +1,50 @@
+name: Sync Official Marketplace Slugs (Weekly)
+
+on:
+  schedule:
+    - cron: '15 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: catalog-state-publish
+  cancel-in-progress: false
+
+jobs:
+  sync-official-slugs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Sync OFFICIAL_MARKETPLACE_SLUGS and run unit tests
+        run: |
+          node scripts/sync-official-slugs.mjs --write
+          npm test
+
+      - name: Commit and push updated constants.mjs to main (with rebase retry)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add scripts/lib/constants.mjs
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(slugs): sync OFFICIAL_MARKETPLACE_SLUGS from Antigravity docs"
+            for attempt in 1 2 3; do
+              if git pull --rebase --autostash origin main && git push origin HEAD:main; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "Failed to push synced official slugs to main after 3 attempts"
+                exit 1
+              fi
+              sleep $((attempt * 3))
+            done
+          fi

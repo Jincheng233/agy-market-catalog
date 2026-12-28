@@ -96,7 +96,12 @@ const MCP_OVERLAY_MERGEABLE_KEYS = new Set([
   'variables',
 ]);
 
-const CANONICAL_REVIEW_REASON_ORDER = ['mcp-variables', 'sidecar-permissions', 'sidecar-arguments'];
+export const CANONICAL_REVIEW_REASON_ORDER = [
+  'mcp-variables',
+  'sidecar-permissions',
+  'sidecar-arguments',
+  'local-hooks',
+];
 
 function sanitizeHexColor(val, allowAlpha = false) {
   if (typeof val !== 'string') return null;
@@ -877,6 +882,7 @@ export function scanPluginCapabilities(
       }
       if (hookEvents.size > 0) {
         hasLifecycleHooks = true;
+        reviewReasonsSet.add('local-hooks');
       }
     }
 

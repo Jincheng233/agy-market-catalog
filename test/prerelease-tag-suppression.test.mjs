@@ -5,7 +5,11 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import { createTarGzBuffer } from '../scripts/lib/tar-stream.mjs';
-import { evaluateRepoSyncUpdate, syncAllRegisteredReleases } from '../scripts/sync-releases.mjs';
+import {
+  CURRENT_CAPABILITY_SCHEMA_VERSION,
+  evaluateRepoSyncUpdate,
+  syncAllRegisteredReleases,
+} from '../scripts/sync-releases.mjs';
 
 const CLEAN_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect x="16" y="16" width="96" height="96" rx="20" fill="#6366f1"/></svg>`;
 const SHA_241 = '1111111111111111111111111111111111111111';
@@ -105,6 +109,7 @@ function makeArchiveManagerFixtureState() {
               hookEvents: [],
               hostEnhancementKind: ['cdp'],
             },
+            capabilitySchemaVersion: CURRENT_CAPABILITY_SCHEMA_VERSION,
             readmeMarkdown: '# Archive Manager 2.4.1',
           },
         },
@@ -433,6 +438,7 @@ test('Pure Git Tag fallback still syncs unassociated stable tags and published r
                 hookEvents: [],
                 hostEnhancementKind: [],
               },
+              capabilitySchemaVersion: CURRENT_CAPABILITY_SCHEMA_VERSION,
             },
           },
         },
@@ -585,6 +591,7 @@ test('Monotonic version guard skips unlocked historical tags <= latest without w
           hookEvents: [],
           hostEnhancementKind: [],
         },
+        capabilitySchemaVersion: CURRENT_CAPABILITY_SCHEMA_VERSION,
       },
     },
   };

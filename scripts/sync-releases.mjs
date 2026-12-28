@@ -20,6 +20,7 @@ const REPO_ROOT = resolve(__dirname, '..');
 const DEPRECATED_GONE_MIN_STRIKES = 3;
 const DEPRECATED_GONE_MIN_ELAPSED_MS = 72 * 3_600_000; // 72 hours
 const NON_ESCALATING_BADGES = new Set(['declarative-only', 'native-theme']);
+export const CURRENT_CAPABILITY_SCHEMA_VERSION = 2;
 
 export function hasCapabilityExpansion(prevCapabilities, nextCapabilities) {
   if (!prevCapabilities) return false;
@@ -70,6 +71,7 @@ export function evaluateRepoSyncUpdate({
   releases = [],
   tarballBuffersByTag = new Map(),
   tarInfoByTag = null,
+  backfillCapabilities = false,
   nowIso = new Date().toISOString(),
 }) {
   const updatedLedger = structuredClone(ledgerRecord);
@@ -191,6 +193,13 @@ export function evaluateRepoSyncUpdate({
           events.push(`TAG_MUTATION_BLOCKED:${updatedLedger.canonicalName}@${rel.tagName}`);
           return { ledgerRecord: updatedLedger, lockRecord: updatedLock, events };
         }
+        const lockedVer = updatedLock.versions[sem.version];
+        const currentSchemaVer = Number(lockedVer.capabilitySchemaVersion || 1);
+        if (backfillCapabilities || currentSchemaVer < CURRENT_CAPABILITY_SCHEMA_VERSION) {
+          lockedVer.capabilities = check.capabilities;
+          lockedVer.capabilitySchemaVersion = CURRENT_CAPABILITY_SCHEMA_VERSION;
+          events.push(`BACKFILLED_CAPABILITIES:${updatedLedger.canonicalName}@${sem.version}`);
+        }
       }
       continue;
     }
@@ -305,6 +314,7 @@ export function evaluateRepoSyncUpdate({
       manifest: inspected.manifest,
       companion: inspected.companion,
       capabilities: inspected.capabilities,
+      capabilitySchemaVersion: CURRENT_CAPABILITY_SCHEMA_VERSION,
       stars: Number(repoByNumericId.stargazers_count || 0),
       readmeMarkdown: inspected.readmeMarkdown,
       readmeZhMarkdown: inspected.readmeZhMarkdown || '',
@@ -333,12 +343,21 @@ export function chunkArray(items, size = 60) {
   return batches;
 }
 
+export function parseSyncCliArgs(argv = process.argv.slice(2)) {
+  return {
+    offline: argv.includes('--offline'),
+    backfillCapabilities: argv.includes('--backfill-capabilities'),
+  };
+}
+
 export async function syncAllRegisteredReleases({
   repoRoot = REPO_ROOT,
   token = process.env.GITHUB_TOKEN || '',
   fetchImpl = fetch,
   nowIso = new Date().toISOString(),
   useGraphql = true,
+  backfillCapabilities = false,
+  offline = false,
 } = {}) {
   const ledgerPath = join(repoRoot, 'state', 'ledger.json');
   const lockPath = join(repoRoot, 'state', 'versions-lock.json');
@@ -357,7 +376,7 @@ export async function syncAllRegisteredReleases({
     return { synced: 0, events: [] };
   }
 
-  if (process.argv.includes('--offline')) {
+  if (offline || process.argv.includes('--offline')) {
     console.log('[sync-releases] Offline mode enabled; skipping remote polling.');
     return { synced: 0, events: ['OFFLINE_MODE'] };
   }
@@ -401,12 +420,22 @@ export async function syncAllRegisteredReleases({
     if (!alreadyLocked && lockEntry?.latest && compareSemver(sem.version, lockEntry.latest) <= 0) {
       return null;
     }
+    const isLatestLocked = Boolean(alreadyLocked && lockEntry?.latest === sem.version);
+    const lockedCommitUnchanged =
+      !alreadyLocked?.commitSha || !commitSha || alreadyLocked.commitSha === commitSha;
+    const needsBackfill = Boolean(
+      isLatestLocked &&
+        lockedCommitUnchanged &&
+        (backfillCapabilities ||
+          Number(alreadyLocked.capabilitySchemaVersion || 1) < CURRENT_CAPABILITY_SCHEMA_VERSION),
+    );
     let npmMirrorPkg = alreadyLocked?.npmMirrorPkg || null;
     let tarballBuf = null;
     let tarInfo = null;
 
-    if (!alreadyLocked) {
-      const dl = await fetchWithLimit(downloadUrl, {
+    if (!alreadyLocked || needsBackfill) {
+      const fetchUrl = alreadyLocked?.tarballUrl || downloadUrl;
+      const dl = await fetchWithLimit(fetchUrl, {
         fetchImpl,
         headers: { 'User-Agent': 'agy-market-catalog-sync/1.6' },
         maxBytes: 0,
@@ -417,20 +446,22 @@ export async function syncAllRegisteredReleases({
         tarballBuf = dl.buffer;
         try {
           tarInfo = await inspectTarGzStream(tarballBuf);
-          const parsed = validatePluginTarball(tarballBuf, {
-            pluginRoot: rec.pluginRoot || '.',
-            allowScopedName: false,
-            fallbackVersion: tagName,
-            requireSelfContained,
-            tarInfo,
-          });
-          if (parsed.iconArtifact) {
-            const iconFile = `${rec.entrySlug}${parsed.iconArtifact.ext}`;
-            writeFileSync(join(stateIconsDir, iconFile), parsed.iconArtifact.sanitizedBuffer);
-            writeFileSync(join(iconsDir, iconFile), parsed.iconArtifact.sanitizedBuffer);
-          }
-          if (parsed.packageJson) {
-            npmMirrorPkg = await probeNpmMirrorPackage(parsed.packageJson, repoByNumericId.full_name);
+          if (!alreadyLocked) {
+            const parsed = validatePluginTarball(tarballBuf, {
+              pluginRoot: rec.pluginRoot || '.',
+              allowScopedName: false,
+              fallbackVersion: tagName,
+              requireSelfContained,
+              tarInfo,
+            });
+            if (parsed.iconArtifact) {
+              const iconFile = `${rec.entrySlug}${parsed.iconArtifact.ext}`;
+              writeFileSync(join(stateIconsDir, iconFile), parsed.iconArtifact.sanitizedBuffer);
+              writeFileSync(join(iconsDir, iconFile), parsed.iconArtifact.sanitizedBuffer);
+            }
+            if (parsed.packageJson) {
+              npmMirrorPkg = await probeNpmMirrorPackage(parsed.packageJson, repoByNumericId.full_name);
+            }
           }
         } catch {
           /* handled inside evaluateRepoSyncUpdate */
@@ -516,6 +547,28 @@ export async function syncAllRegisteredReleases({
             commitSha: t.commitSha,
             assets: [],
             publishedAt: t.committedDate || null,
+          });
+        }
+
+        const lockEntryForRec = versionsLock.locks[rec.entrySlug];
+        const latestLocked = lockEntryForRec?.latest ? lockEntryForRec.versions?.[lockEntryForRec.latest] : null;
+        const latestLockedTag = typeof latestLocked?.gitTag === 'string' ? latestLocked.gitTag.trim() : '';
+        if (
+          latestLocked &&
+          latestLockedTag &&
+          latestLocked.commitSha &&
+          !seenTagNames.has(latestLockedTag) &&
+          !suppressedTagNames.has(latestLockedTag) &&
+          (backfillCapabilities ||
+            (candidateTags.length > 0 &&
+              Number(latestLocked.capabilitySchemaVersion || 1) < CURRENT_CAPABILITY_SCHEMA_VERSION))
+        ) {
+          seenTagNames.add(latestLockedTag);
+          candidateTags.push({
+            tagName: latestLockedTag,
+            commitSha: latestLocked.commitSha,
+            assets: [],
+            publishedAt: latestLocked.publishedAt || null,
           });
         }
 
@@ -618,6 +671,28 @@ export async function syncAllRegisteredReleases({
           });
         }
 
+        const latestLocked = lockEntry?.latest ? lockEntry.versions?.[lockEntry.latest] : null;
+        const latestLockedTag = typeof latestLocked?.gitTag === 'string' ? latestLocked.gitTag.trim() : '';
+        if (
+          latestLocked &&
+          latestLockedTag &&
+          latestLocked.commitSha &&
+          !seenTagNames.has(latestLockedTag) &&
+          !suppressedTagNames.has(latestLockedTag) &&
+          (backfillCapabilities ||
+            (candidateTags.length > 0 &&
+              Number(latestLocked.capabilitySchemaVersion || 1) < CURRENT_CAPABILITY_SCHEMA_VERSION))
+        ) {
+          seenTagNames.add(latestLockedTag);
+          candidateTags.push({
+            tagName: latestLockedTag,
+            commitSha: latestLocked.commitSha,
+            assets: [],
+            publishedAt: latestLocked.publishedAt || null,
+            useLockedCommitSha: true,
+          });
+        }
+
         for (const r of candidateTags) {
           const sem = parseSemver(r.tagName);
           if (
@@ -628,19 +703,24 @@ export async function syncAllRegisteredReleases({
           ) {
             continue;
           }
-          const refRes = await fetchImpl(
-            `https://api.github.com/repositories/${rec.repositoryId}/commits/${encodeURIComponent(r.tagName)}`,
-            { headers, signal: AbortSignal.timeout(15_000) },
-          );
-          if (!refRes.ok) continue;
-          const refJson = await refRes.json();
-          const publishedAt =
-            r.publishedAt || refJson?.commit?.committer?.date || refJson?.commit?.author?.date || null;
+          let commitSha = r.commitSha || '';
+          let publishedAt = r.publishedAt || null;
+          if (!r.useLockedCommitSha) {
+            const refRes = await fetchImpl(
+              `https://api.github.com/repositories/${rec.repositoryId}/commits/${encodeURIComponent(r.tagName)}`,
+              { headers, signal: AbortSignal.timeout(15_000) },
+            );
+            if (!refRes.ok) continue;
+            const refJson = await refRes.json();
+            commitSha = refJson.sha;
+            publishedAt =
+              r.publishedAt || refJson?.commit?.committer?.date || refJson?.commit?.author?.date || null;
+          }
           const prepared = await downloadAndPrepareCandidate({
             rec,
             repoByNumericId,
             tagName: r.tagName,
-            commitSha: refJson.sha,
+            commitSha,
             assets: r.assets,
             publishedAt,
           });
@@ -660,6 +740,7 @@ export async function syncAllRegisteredReleases({
       releases,
       tarballBuffersByTag,
       tarInfoByTag,
+      backfillCapabilities,
       nowIso,
     });
     ledger.entries[rec.canonicalName] = out.ledgerRecord;
@@ -685,6 +766,7 @@ export async function syncAllRegisteredReleases({
 }
 
 if (import.meta.url === pathToFileURL(resolve(process.argv[1] || '')).href) {
-  const res = await syncAllRegisteredReleases();
+  const cliOpts = parseSyncCliArgs(process.argv.slice(2));
+  const res = await syncAllRegisteredReleases(cliOpts);
   console.log(`[sync-releases] Checked ${res.synced} plugins (${res.events.length} events)`);
 }

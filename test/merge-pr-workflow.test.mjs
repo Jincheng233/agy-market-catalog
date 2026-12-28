@@ -110,6 +110,7 @@ test('All .github/workflows/*.yml pass LF/BOM, YAML syntax, fork-safety, and con
     'pr-gate.yml',
     'regate.yml',
     'sync-catalog.yml',
+    'sync-official-slugs.yml',
   ]);
 
   for (const wf of wfFiles) {
@@ -126,6 +127,7 @@ test('All .github/workflows/*.yml pass LF/BOM, YAML syntax, fork-safety, and con
     'pr-gate.yml',
     'regate.yml',
     'sync-catalog.yml',
+    'sync-official-slugs.yml',
   ]) {
     const raw = readFileSync(join(WORKFLOWS_DIR, stateWf), 'utf8');
     assert.match(raw, /group:\s*catalog-state-publish/, `${stateWf} missing shared concurrency group`);

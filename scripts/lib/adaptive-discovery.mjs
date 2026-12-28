@@ -18,7 +18,7 @@ import {
 } from './discovery-sources.mjs';
 
 export const DISCOVERY_STATE_SCHEMA_VERSION = 1;
-export const CURRENT_VALIDATOR_VERSION = 3;
+export const CURRENT_VALIDATOR_VERSION = 4;
 
 export const SLICER_N_SAFE = 900;
 export const SLICER_MIN_SPAN_MS = 3_600_000; // 1 hour
