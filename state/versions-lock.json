@@ -3526,7 +3526,7 @@
       }
     },
     "azwosile__agy-market": {
-      "latest": "2.3.0",
+      "latest": "2.3.1",
       "versions": {
         "1.0.0": {
           "gitTag": "v1.0.0",
@@ -4832,6 +4832,71 @@
             "displayName": "AGY Market · 反重力插件市场",
             "description": "Community plugin marketplace for Google Antigravity — browse, search, inspect capability badges, and install language-agnostic plugins from the right Sidebar panel.",
             "version": "2.3.0",
+            "logo": "assets/logo.png",
+            "author": {
+              "name": "azwosile",
+              "url": "https://github.com/azwosile"
+            },
+            "homepage": "https://github.com/azwosile/agy-market",
+            "repository": "https://github.com/azwosile/agy-market",
+            "suggestedPrompts": [
+              "Open the AGY Market plugin marketplace pane",
+              "Search AGY Market for UI theme or productivity plugins",
+              "Check installed community plugins and available updates"
+            ]
+          },
+          "companion": {
+            "schemaVersion": 1,
+            "pluginRoot": ".",
+            "categories": [
+              "productivity",
+              "developer-tools"
+            ],
+            "tags": [
+              "marketplace",
+              "sidecar",
+              "plugin-manager"
+            ],
+            "platforms": [
+              "win32",
+              "darwin",
+              "linux"
+            ],
+            "releaseAsset": "agy-market.tar.gz",
+            "preservePaths": []
+          },
+          "capabilities": {
+            "badges": [
+              "sidecar-ui",
+              "host-enhancement"
+            ],
+            "rulesEstimatedTokens": 0,
+            "mcpServers": [],
+            "mcpRemoteDomains": [],
+            "hookEvents": [],
+            "hostEnhancementKind": [
+              "cdp"
+            ],
+            "themesPreview": [],
+            "reviewReasons": []
+          },
+          "capabilitySchemaVersion": 2,
+          "stars": 135,
+          "iconExt": ".png",
+          "npmMirrorPkg": null
+        },
+        "2.3.1": {
+          "gitTag": "v2.3.1",
+          "commitSha": "4a37f952581b90eb1538e70c4182df541a2e4fbd",
+          "tarballUrl": "https://github.com/azwosile/agy-market/releases/download/v2.3.1/agy-market.tar.gz",
+          "sha256": "2bb7ac613a7846e753fd79fe5a2a7eeacd4334aba0725a5cb17c1cec5987a7d3",
+          "sizeBytes": 534955,
+          "publishedAt": "2026-12-28T08:57:41Z",
+          "manifest": {
+            "name": "agy-market",
+            "displayName": "AGY Market · 反重力插件市场",
+            "description": "Community plugin marketplace for Google Antigravity — browse, search, inspect capability badges, and install language-agnostic plugins from the right Sidebar panel.",
+            "version": "2.3.1",
             "logo": "assets/logo.png",
             "author": {
               "name": "azwosile",
