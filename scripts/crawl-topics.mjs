@@ -68,6 +68,7 @@ import {
   resolveRepoSnapshotZeroQuota,
   selectReleaseTarballAsset,
   synthesizeGitCommitVersion,
+  TARBALL_FETCH_TIMEOUT_MS,
 } from './lib/discovery-sources.mjs';
 import {
   batchAuthorExpansion,
@@ -95,6 +96,209 @@ const REPO_ROOT = resolve(__dirname, '..');
 const USER_AGENT = 'agy-market-topic-crawler/1.6';
 const EVICT_404_MIN_STRIKES = 3;
 const EVICT_404_MIN_ELAPSED_MS = 72 * 3_600_000; // 72 hours
+
+export const CURRENT_CAPABILITY_SCHEMA_VERSION = 2;
+export const DEFAULT_MAX_NEG_CACHE_RETRIES = 150;
+export const DEFAULT_AUTO_CAPABILITY_BACKFILL_CAP = 30;
+export const DEFAULT_EXPLICIT_CAPABILITY_BACKFILL_CAP = 150;
+
+const HIGH_PRIORITY_THEME_SOURCE_RE = /^code:C1[345]-/;
+const HIGH_PRIORITY_THEME_NAME_RE = /(?:antigravity[-_]?themes?|\bagy[-_]?themes?)/i;
+const HIGH_PRIORITY_THEME_TOPIC_RE = /^antigravity-themes?$/i;
+
+/**
+ * Partitions total run time budget cleanly across all crawler stages:
+ *   - Stage 1 (Discovery: aggregators, search, snowball, npm): <= 35%
+ *   - Stage 2 (GraphQL 2A-Heartbeat, 2A-Novel, 2B-Inspect):    <= 65%
+ *   - Stage 3 (Tarball download, validation & cap backfill):   <= 92%
+ *   - Margin (>= 8%): Stage 4 dedup, state persistence & build-catalog.mjs
+ */
+export function computeStageDeadlines(runStartedAtMs, timeBudgetMs) {
+  const effectiveTimeBudgetMs = Number(timeBudgetMs) > 0 ? Math.floor(Number(timeBudgetMs)) : 0;
+  if (effectiveTimeBudgetMs <= 0) {
+    return {
+      effectiveTimeBudgetMs: 0,
+      runDeadlineMs: 0,
+      stage1DeadlineMs: 0,
+      stage2DeadlineMs: 0,
+      stage3DeadlineMs: 0,
+    };
+  }
+  return {
+    effectiveTimeBudgetMs,
+    runDeadlineMs: runStartedAtMs + effectiveTimeBudgetMs,
+    stage1DeadlineMs: runStartedAtMs + Math.floor(effectiveTimeBudgetMs * 0.35),
+    stage2DeadlineMs: runStartedAtMs + Math.floor(effectiveTimeBudgetMs * 0.65),
+    stage3DeadlineMs: runStartedAtMs + Math.floor(effectiveTimeBudgetMs * 0.92),
+  };
+}
+
+export function isHighPriorityThemeCandidate(candidate) {
+  if (!candidate || typeof candidate !== 'object') return false;
+  const sources =
+    candidate.discoverySources instanceof Set
+      ? [...candidate.discoverySources]
+      : Array.isArray(candidate.discoverySources)
+        ? candidate.discoverySources
+        : [];
+  if (sources.some((s) => HIGH_PRIORITY_THEME_SOURCE_RE.test(String(s || '')))) return true;
+  const keyOrName = `${candidate.key || ''} ${candidate.repoMeta?.name || ''}`;
+  if (HIGH_PRIORITY_THEME_NAME_RE.test(keyOrName)) return true;
+  const topics = Array.isArray(candidate.repoMeta?.topics) ? candidate.repoMeta.topics : [];
+  if (topics.some((t) => HIGH_PRIORITY_THEME_TOPIC_RE.test(String(t || '').trim()))) return true;
+  return false;
+}
+
+/**
+ * Partitions and prioritizes candidates so fresh discoveries (especially C13-C15 / native themes
+ * and never-seen repos) are ALWAYS processed ahead of invalidated negative-cache retries, and
+ * bounds invalidated negative-cache retries (`validatorVersion < CURRENT_VALIDATOR_VERSION`) per run
+ * so large validator-bump backlogs drain monotonically without starving fresh themes.
+ */
+export function prioritizeAndPartitionCandidates(
+  orderedCandidates,
+  {
+    cachedByRepoKey = new Map(),
+    negCacheEntries = {},
+    nowMs = Date.now(),
+    ignoreNegCache = false,
+    forceRefresh = false,
+    maxNegCacheRetries = DEFAULT_MAX_NEG_CACHE_RETRIES,
+    validatorVersion = CURRENT_VALIDATOR_VERSION,
+  } = {},
+) {
+  const cliNovel = [];
+  const freshThemeCandidates = [];
+  const freshNovelCandidates = [];
+  const themeInvalidatedNegRetries = [];
+  const generalInvalidatedNegRetries = [];
+  const normalNegRetries = [];
+  const positiveCandidates = [];
+  const skippedNegCacheCandidates = [];
+
+  const hasCachedKey = (k) =>
+    cachedByRepoKey instanceof Map ? cachedByRepoKey.has(k) : Boolean(cachedByRepoKey?.[k]);
+
+  for (const c of orderedCandidates || []) {
+    if (!c || !c.key) continue;
+    const isCli =
+      c.priority === 0 ||
+      (c.discoverySources instanceof Set
+        ? c.discoverySources.has('cli-repo')
+        : Array.isArray(c.discoverySources) && c.discoverySources.includes('cli-repo'));
+
+    if (hasCachedKey(c.key)) {
+      positiveCandidates.push(c);
+      continue;
+    }
+
+    const isTheme = isHighPriorityThemeCandidate(c);
+    const existingNeg = negCacheEntries?.[c.key];
+
+    if (!existingNeg || ignoreNegCache || forceRefresh) {
+      if (isCli) cliNovel.push(c);
+      else if (isTheme) freshThemeCandidates.push(c);
+      else freshNovelCandidates.push(c);
+      continue;
+    }
+
+    const decision = shouldSkipNegativeCache(existingNeg, {
+      nowMs,
+      observedPushedAt: c.repoMeta?.pushed_at || null,
+      validatorVersion,
+      phase: 'pre-network',
+    });
+
+    if (decision.skip) {
+      skippedNegCacheCandidates.push(c);
+      continue;
+    }
+
+    if (isCli) {
+      cliNovel.push(c);
+      continue;
+    }
+
+    if (decision.wakeReason === 'validator_upgraded') {
+      if (isTheme) themeInvalidatedNegRetries.push(c);
+      else generalInvalidatedNegRetries.push(c);
+    } else {
+      normalNegRetries.push(c);
+    }
+  }
+
+  // Drain more recently pushed / higher-priority invalidated neg-cache entries first
+  generalInvalidatedNegRetries.sort((a, b) => {
+    const aPushed = Date.parse(a.repoMeta?.pushed_at || negCacheEntries?.[a.key]?.pushedAt || '') || 0;
+    const bPushed = Date.parse(b.repoMeta?.pushed_at || negCacheEntries?.[b.key]?.pushedAt || '') || 0;
+    return a.priority - b.priority || bPushed - aPushed || a.key.localeCompare(b.key);
+  });
+
+  const effectiveRetryCap =
+    Number.isFinite(Number(maxNegCacheRetries)) && Number(maxNegCacheRetries) >= 0
+      ? Math.floor(Number(maxNegCacheRetries))
+      : Number.POSITIVE_INFINITY;
+
+  const allInvalidatedRetries = [...themeInvalidatedNegRetries, ...generalInvalidatedNegRetries];
+  const activeInvalidatedNegRetries = Number.isFinite(effectiveRetryCap)
+    ? allInvalidatedRetries.slice(0, effectiveRetryCap)
+    : allInvalidatedRetries;
+  const deferredNegCacheCandidates = Number.isFinite(effectiveRetryCap)
+    ? allInvalidatedRetries.slice(effectiveRetryCap)
+    : [];
+
+  const activeThemeNegRetries = [];
+  const activeGeneralNegRetries = [];
+  for (const c of activeInvalidatedNegRetries) {
+    if (isHighPriorityThemeCandidate(c)) activeThemeNegRetries.push(c);
+    else activeGeneralNegRetries.push(c);
+  }
+
+  const novelStage2AQueue = [
+    ...cliNovel,
+    ...freshThemeCandidates,
+    ...freshNovelCandidates,
+    ...activeThemeNegRetries,
+    ...normalNegRetries,
+    ...activeGeneralNegRetries,
+  ];
+
+  const prioritizedCandidates = [
+    ...cliNovel,
+    ...freshThemeCandidates,
+    ...freshNovelCandidates,
+    ...activeThemeNegRetries,
+    ...positiveCandidates,
+    ...normalNegRetries,
+    ...activeGeneralNegRetries,
+  ];
+
+  const deferredNegCacheKeys = new Set(deferredNegCacheCandidates.map((c) => c.key));
+  const skippedNegCacheKeys = new Set(skippedNegCacheCandidates.map((c) => c.key));
+  const freshNovelKeys = new Set([
+    ...cliNovel.map((c) => c.key),
+    ...freshThemeCandidates.map((c) => c.key),
+    ...freshNovelCandidates.map((c) => c.key),
+  ]);
+
+  return {
+    cliNovel,
+    freshThemeCandidates,
+    freshNovelCandidates,
+    activeThemeNegRetries,
+    normalNegRetries,
+    activeGeneralNegRetries,
+    activeInvalidatedNegRetries,
+    deferredNegCacheCandidates,
+    deferredNegCacheKeys,
+    skippedNegCacheCandidates,
+    skippedNegCacheKeys,
+    positiveCandidates,
+    novelStage2AQueue,
+    prioritizedCandidates,
+    freshNovelKeys,
+  };
+}
 
 function sleep(ms) {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
@@ -354,6 +558,7 @@ export function buildTrack2PluginRecord({
       taxonomyVersion: inferredTaxonomy.taxonomyVersion || TAXONOMY_VERSION,
     },
     capabilities: inspected.capabilities,
+    capabilitySchemaVersion: CURRENT_CAPABILITY_SCHEMA_VERSION,
     authenticity: {
       score: inspected.authenticity?.score ?? 1,
       compatTier: inspected.authenticity?.compatTier || 'compatible',
@@ -525,6 +730,9 @@ export function parseCrawlerCliArgs(argv = process.argv.slice(2)) {
     zeroQuota: false,
     noGraphql: false,
     backfill: false,
+    backfillCapabilities: false,
+    maxNegCacheRetries: DEFAULT_MAX_NEG_CACHE_RETRIES,
+    maxCapabilityBackfills: 0,
     outReadmesDir: '',
     seedReadmesDir: '',
     timeBudgetMs: 0,
@@ -578,6 +786,16 @@ export function parseCrawlerCliArgs(argv = process.argv.slice(2)) {
       opts.noGraphql = true;
     } else if (arg === '--backfill') {
       opts.backfill = true;
+    } else if (arg === '--backfill-capabilities') {
+      opts.backfillCapabilities = true;
+    } else if (arg === '--max-neg-cache-retries' && i + 1 < argv.length) {
+      opts.maxNegCacheRetries = Math.max(0, parseInt(argv[++i], 10) || 0);
+    } else if (arg.startsWith('--max-neg-cache-retries=')) {
+      opts.maxNegCacheRetries = Math.max(0, parseInt(arg.slice('--max-neg-cache-retries='.length), 10) || 0);
+    } else if (arg === '--max-capability-backfills' && i + 1 < argv.length) {
+      opts.maxCapabilityBackfills = Math.max(0, parseInt(argv[++i], 10) || 0);
+    } else if (arg.startsWith('--max-capability-backfills=')) {
+      opts.maxCapabilityBackfills = Math.max(0, parseInt(arg.slice('--max-capability-backfills='.length), 10) || 0);
     } else if (arg === '--time-budget-ms' && i + 1 < argv.length) {
       opts.timeBudgetMs = Math.max(0, parseInt(argv[++i], 10) || 0);
     } else if (arg.startsWith('--time-budget-ms=')) {
@@ -602,6 +820,9 @@ export function parseCrawlerCliArgs(argv = process.argv.slice(2)) {
     zeroQuota: opts.zeroQuota,
     noGraphql: opts.noGraphql,
     backfill: opts.backfill,
+    backfillCapabilities: opts.backfillCapabilities,
+    maxNegCacheRetries: opts.maxNegCacheRetries,
+    maxCapabilityBackfills: opts.maxCapabilityBackfills,
     outReadmesDir: opts.outReadmesDir,
     seedReadmesDir: opts.seedReadmesDir,
     timeBudgetMs: opts.timeBudgetMs,
@@ -630,6 +851,9 @@ export async function crawlExperimentalTopics({
   zeroQuota = false,
   noGraphql = false,
   backfill = false,
+  backfillCapabilities = false,
+  maxNegCacheRetries = DEFAULT_MAX_NEG_CACHE_RETRIES,
+  maxCapabilityBackfills = 0,
   repoSearchPoolBudget = 45,
   codeSearchPoolBudget = 25,
   outReadmesDir = '',
@@ -643,11 +867,24 @@ export async function crawlExperimentalTopics({
   catalogBaseUrl = process.env.AGY_MARKET_CATALOG_BASE_URL || DEFAULT_CATALOG_BASE_URL,
 } = {}) {
   const runStartedAtMs = Date.now();
-  const effectiveTimeBudgetMs = Number(timeBudgetMs) > 0 ? Number(timeBudgetMs) : 0;
-  const searchDeadlineMs = effectiveTimeBudgetMs > 0 ? runStartedAtMs + Math.floor(effectiveTimeBudgetMs * 0.4) : 0;
-  const runDeadlineMs = effectiveTimeBudgetMs > 0 ? runStartedAtMs + effectiveTimeBudgetMs : 0;
-  const isSearchBudgetExceeded = () => searchDeadlineMs > 0 && Date.now() >= searchDeadlineMs;
-  const isTimeBudgetExceeded = () => runDeadlineMs > 0 && Date.now() >= runDeadlineMs;
+  const {
+    effectiveTimeBudgetMs,
+    runDeadlineMs,
+    stage1DeadlineMs,
+    stage2DeadlineMs,
+    stage3DeadlineMs,
+  } = computeStageDeadlines(runStartedAtMs, timeBudgetMs);
+  const isStage1BudgetExceeded = () => stage1DeadlineMs > 0 && Date.now() >= stage1DeadlineMs;
+  const isStage2BudgetExceeded = () => stage2DeadlineMs > 0 && Date.now() >= stage2DeadlineMs;
+  const isStage3BudgetExceeded = () => stage3DeadlineMs > 0 && Date.now() >= stage3DeadlineMs;
+
+  function logProgress(stage, msg) {
+    const now = Date.now();
+    const elapsedSec = ((now - runStartedAtMs) / 1000).toFixed(1);
+    const remPart =
+      effectiveTimeBudgetMs > 0 ? ` rem=${Math.max(0, (runDeadlineMs - now) / 1000).toFixed(1)}s` : '';
+    process.stdout.write(`[crawl-topics] [${new Date(now).toISOString()}] [+${elapsedSec}s${remPart}] ${stage}: ${msg}\n`);
+  }
   const ledgerPath = join(repoRoot, 'state', 'ledger.json');
   const cachePath = join(repoRoot, 'state', 'unverified-cache.json');
   const negCachePath = join(repoRoot, 'state', 'crawl-negative-cache.json');
@@ -756,17 +993,27 @@ export async function crawlExperimentalTopics({
 
   const useGraphql = Boolean(token) && !zeroQuota && !noGraphql;
 
-  async function githubApiGetJson(url, { isCodeSearch = false } = {}) {
+  logProgress(
+    'Start',
+    `budget=${effectiveTimeBudgetMs > 0 ? `${(effectiveTimeBudgetMs / 60_000).toFixed(1)}m (S1<=${Math.round((stage1DeadlineMs - runStartedAtMs) / 1000)}s, S2<=${Math.round((stage2DeadlineMs - runStartedAtMs) / 1000)}s, S3<=${Math.round((stage3DeadlineMs - runStartedAtMs) / 1000)}s)` : 'unlimited'}, cachedRepos=${cachedByRepoKey.size}, negCache=${Object.keys(negCache.entries).length}, graphql=${useGraphql}, backfillCap=${Boolean(backfillCapabilities)}`,
+  );
+
+  async function githubApiGetJson(url, { isCodeSearch = false, deadlineMs = 0 } = {}) {
     if (restState.disabled || restState.rateLimited) {
       return { ok: false, status: 403, rateLimited: true, data: null };
     }
     if (isCodeSearch && restState.codeSearchDisabled) {
       return { ok: false, status: 401, rateLimited: false, data: null };
     }
+    if (deadlineMs > 0 && Date.now() >= deadlineMs) {
+      return { ok: false, status: 0, rateLimited: false, deadlineExceeded: true, data: null };
+    }
+    const effectiveTimeoutMs =
+      deadlineMs > 0 ? Math.max(500, Math.min(15_000, deadlineMs - Date.now())) : 15_000;
     try {
       const res = await fetchWithLimit(url, {
         headers: apiHeaders,
-        timeoutMs: 15_000,
+        timeoutMs: effectiveTimeoutMs,
         maxBytes: 4 * 1024 * 1024,
         fetchImpl,
       });
@@ -880,7 +1127,13 @@ export async function crawlExperimentalTopics({
   }
 
   // Priority 10-20: Channel B (`data/aggregators.json` + auto-promoted `state/discovered-aggregators.json`) — zero REST quota!
+  logProgress(
+    'Stage 1',
+    `start (aggregators=${Boolean(enableAggregators)}, search=${Boolean(enableSearch)}, explicitRepos=${explicitRepos.length})`,
+  );
   const curatedAggregatorRepos = new Set();
+  let aggregatorsFetched = 0;
+  let aggregatorsDeferred = 0;
   if (enableAggregators) {
     const curatedAggs = loadAggregatorsConfig(repoRoot);
     for (const agg of curatedAggs) curatedAggregatorRepos.add(agg.repo.toLowerCase());
@@ -915,7 +1168,16 @@ export async function crawlExperimentalTopics({
       }
 
       if (agg.files.length > 0) {
-        const fetched = await fetchAggregatorCandidates(agg, { fetchImpl, userAgent: USER_AGENT });
+        if (isStage1BudgetExceeded()) {
+          aggregatorsDeferred += 1;
+          continue;
+        }
+        aggregatorsFetched += 1;
+        const fetched = await fetchAggregatorCandidates(agg, {
+          fetchImpl,
+          userAgent: USER_AGENT,
+          deadlineMs: stage1DeadlineMs,
+        });
         for (const item of fetched.candidates) {
           const isSelf = item.fullName.toLowerCase() === agg.repo.toLowerCase();
           upsertCandidate(item.fullName, {
@@ -983,9 +1245,13 @@ export async function crawlExperimentalTopics({
 
     // 2. npm Search Bridge (0 GitHub API quota; fail-open!)
     const npmBridgeTask = (async () => {
-      if (zeroQuota) return;
+      if (zeroQuota || isStage1BudgetExceeded()) return;
       try {
-        const npmOut = await discoverFromNpmSearch({ fetchImpl, userAgent: USER_AGENT });
+        const npmOut = await discoverFromNpmSearch({
+          fetchImpl,
+          userAgent: USER_AGENT,
+          deadlineMs: stage1DeadlineMs,
+        });
         for (const nc of npmOut.candidates) {
           upsertCandidate(nc.fullName, {
             explicitSubpaths: nc.explicitSubpaths,
@@ -1000,7 +1266,7 @@ export async function crawlExperimentalTopics({
 
     // 3. Author-Centric GraphQL Snowball (`E_author`, 1 pt / 20 owners)
     const authorSnowballTask = (async () => {
-      if (!useGraphql || ownerRepoCountInts.size === 0) return;
+      if (!useGraphql || ownerRepoCountInts.size === 0 || isStage1BudgetExceeded()) return;
       const selectedOwners = selectAuthorsForExpansion(ownerRepoCountInts, { runSlot });
       if (selectedOwners.length === 0) return;
       const allKnown = new Set([...knownValidRepoKeys, ...Object.keys(negCache.entries).map((k) => k.toLowerCase())]);
@@ -1009,6 +1275,7 @@ export async function crawlExperimentalTopics({
         token,
         fetchImpl,
         userAgent: USER_AGENT,
+        deadlineMs: stage1DeadlineMs,
       });
       if (authOut.ok) {
         for (const ac of authOut.candidates) {
@@ -1023,7 +1290,7 @@ export async function crawlExperimentalTopics({
 
     // 4. Adaptive Bandit-Allocated Repo Search
     const repoSearchTask = (async () => {
-      if (restState.disabled || restState.rateLimited) return;
+      if (restState.disabled || restState.rateLimited || isStage1BudgetExceeded()) return;
       const autoTopicArms = Object.values(discoveryState.autoTopics || {})
         .filter((t) => t && t.queryId && t.query)
         .map((t) => ({ id: t.queryId, baseQuery: t.query, maxUnits: 3 }));
@@ -1032,7 +1299,7 @@ export async function crawlExperimentalTopics({
 
       const alloc = bandit.allocateBudget(repoArms, repoSearchPoolBudget, banditState);
       for (const arm of repoArms) {
-        if (restState.rateLimited) break;
+        if (restState.rateLimited || isStage1BudgetExceeded()) break;
         const pageBudget = alloc.get(arm.id) || 0;
         if (pageBudget <= 0) continue;
 
@@ -1045,13 +1312,17 @@ export async function crawlExperimentalTopics({
           backfill,
           isNovelItem: (repo) => !knownValidRepoKeys.has(String(repo?.full_name || '').toLowerCase()),
           fetchPageFn: async (queryString, page, perPage) => {
-            if (restState.rateLimited || isSearchBudgetExceeded()) {
+            if (restState.rateLimited || isStage1BudgetExceeded()) {
               return { ok: false, rateLimited: restState.rateLimited, totalCount: 0, items: [] };
             }
             const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(queryString)}&sort=updated&per_page=${perPage}&page=${page}`;
-            const res = await githubApiGetJson(url);
-            if (searchDelayMs > 0 && !restState.rateLimited) {
-              await sleep(Math.min(searchDelayMs, 2500));
+            const res = await githubApiGetJson(url, { deadlineMs: stage1DeadlineMs });
+            if (searchDelayMs > 0 && !restState.rateLimited && !isStage1BudgetExceeded()) {
+              const boundedDelay =
+                stage1DeadlineMs > 0
+                  ? Math.max(0, Math.min(searchDelayMs, 2500, stage1DeadlineMs - Date.now()))
+                  : Math.min(searchDelayMs, 2500);
+              if (boundedDelay > 0) await sleep(boundedDelay);
             }
             if (!res.ok || !res.data) {
               return { ok: false, rateLimited: res.rateLimited, totalCount: 0, items: [] };
@@ -1081,23 +1352,40 @@ export async function crawlExperimentalTopics({
 
     // 5. Concurrent Code Search via `CodeSearchPacer` + `VALIDATED_CODE_SEARCH_QUERIES`
     const codeSearchTask = (async () => {
-      if (restState.codeSearchDisabled || restState.disabled || !token) return;
+      if (restState.codeSearchDisabled || restState.disabled || !token || isStage1BudgetExceeded()) return;
       const saturatedRepos = Object.keys(discoveryState.saturatedMonorepos || {});
-      const codeArms = VALIDATED_CODE_SEARCH_QUERIES.map((c) => ({
-        id: `code:${c.id}`,
-        spec: c,
-        maxUnits: c.maxPages || 3,
-      }));
+      const codeArms = VALIDATED_CODE_SEARCH_QUERIES.map((c) => {
+        const id = `code:${c.id}`;
+        return {
+          id,
+          spec: c,
+          maxUnits: c.maxPages || 3,
+          minUnits: HIGH_PRIORITY_THEME_SOURCE_RE.test(id) ? 1 : 0,
+        };
+      });
       for (const a of codeArms) allBanditArmIds.push(a.id);
 
       const alloc = bandit.allocateBudget(codeArms, codeSearchPoolBudget, banditState);
+      // Prioritize Tier-S1 native theme queries (C13-C15) & never-pulled S1 arms first so tight budgets always sample them
+      const orderedCodeArms = [...codeArms].sort((a, b) => {
+        const aTheme = HIGH_PRIORITY_THEME_SOURCE_RE.test(a.id) ? 0 : 1;
+        const bTheme = HIGH_PRIORITY_THEME_SOURCE_RE.test(b.id) ? 0 : 1;
+        if (aTheme !== bTheme) return aTheme - bTheme;
+        const aTier = a.spec?.tier === 'S1' ? 0 : 1;
+        const bTier = b.spec?.tier === 'S1' ? 0 : 1;
+        if (aTier !== bTier) return aTier - bTier;
+        const aNever = bandit.getArmStats(banditState, a.id).totalPulls === 0 ? 0 : 1;
+        const bNever = bandit.getArmStats(banditState, b.id).totalPulls === 0 ? 0 : 1;
+        return aNever - bNever;
+      });
       const pacer = new CodeSearchPacer({
         minIntervalMs: codeSearchDelayMs,
         maxPagesPerRun: codeSearchPoolBudget,
+        deadlineMs: stage1DeadlineMs,
       });
 
-      for (const arm of codeArms) {
-        if (pacer.disabled) break;
+      for (const arm of orderedCodeArms) {
+        if (pacer.disabled || isStage1BudgetExceeded()) break;
         const pageBudget = alloc.get(arm.id) || 0;
         if (pageBudget <= 0) continue;
 
@@ -1106,9 +1394,10 @@ export async function crawlExperimentalTopics({
           maxExclusions: 5,
         });
         let pagesUsed = 0;
+        const armPriority = HIGH_PRIORITY_THEME_SOURCE_RE.test(arm.id) ? 12 : 35;
 
         for (let page = 1; page <= pageBudget; page++) {
-          if (pacer.disabled || isSearchBudgetExceeded()) break;
+          if (pacer.disabled || isStage1BudgetExceeded()) break;
           const url = `https://api.github.com/search/code?q=${encodeURIComponent(effectiveQuery)}&per_page=100&page=${page}`;
           const res = await pacer.fetchPage(url, { headers: apiHeaders, fetchImpl });
           if (res.skipped) break;
@@ -1124,7 +1413,7 @@ export async function crawlExperimentalTopics({
             upsertCandidate(repoFullName, {
               explicitSubpaths: subpath ? [subpath] : [],
               source: arm.id,
-              priority: 35,
+              priority: armPriority,
             });
           }
           const totalCount = Number(res.data.total_count || 0);
@@ -1149,8 +1438,22 @@ export async function crawlExperimentalTopics({
     (a, b) => a.priority - b.priority || a.key.localeCompare(b.key),
   );
   const effectiveCandidates = maxRepos > 0 ? orderedCandidates.slice(0, maxRepos) : orderedCandidates;
+  const partitioned = prioritizeAndPartitionCandidates(effectiveCandidates, {
+    cachedByRepoKey,
+    negCacheEntries: negCache.entries,
+    nowMs,
+    ignoreNegCache,
+    forceRefresh,
+    maxNegCacheRetries,
+    validatorVersion: CURRENT_VALIDATOR_VERSION,
+  });
 
-  // Stage 2: Two-Stage GraphQL Batch Prefetch (when token available & GraphQL enabled)
+  logProgress(
+    'Stage 1',
+    `done (candidates=${effectiveCandidates.length}, aggFetched=${aggregatorsFetched}, aggDeferred=${aggregatorsDeferred}, freshThemes=${partitioned.freshThemeCandidates.length}, freshNovel=${partitioned.freshNovelCandidates.length}, negRetries=${partitioned.activeInvalidatedNegRetries.length}, negRetryCapped=${partitioned.deferredNegCacheCandidates.length}, negSkip=${partitioned.skippedNegCacheCandidates.length}, deadlineHit=${isStage1BudgetExceeded()})`,
+  );
+
+  // Stage 2: Two-Stage GraphQL Batch Prefetch (when token available & GraphQL enabled, strictly bounded by stage2DeadlineMs)
   const graphqlStage2BNodes = new Map();
   const graphqlNotFoundKeys = new Set();
   const graphqlIneligibleKeys = new Set();
@@ -1188,14 +1491,25 @@ export async function crawlExperimentalTopics({
   }
 
   if (useGraphql) {
-    const stage2BQueue = new Set();
+    const stage2BChangedCached = [];
+    const stage2BNovelPassed = [];
+    const novelReposForStage2A = partitioned.novelStage2AQueue.map((c) => c.fullName);
 
-    // Stage 2A-Heartbeat (`B=50`, NO `rootTree`) for due cached valid repos
-    if (cachedHeartbeatReposToCheck.length > 0) {
+    // Stage 2A-Heartbeat (`B=50`, NO `rootTree`) for due cached valid repos (capped at <=30% of Stage 2 remaining)
+    if (cachedHeartbeatReposToCheck.length > 0 && !isStage2BudgetExceeded()) {
+      const hbDeadlineMs =
+        stage2DeadlineMs > 0
+          ? Math.min(stage2DeadlineMs, Date.now() + Math.floor(Math.max(0, stage2DeadlineMs - Date.now()) * 0.3))
+          : 0;
+      logProgress(
+        'Stage 2A-Heartbeat',
+        `start (repos=${cachedHeartbeatReposToCheck.length}${hbDeadlineMs > 0 ? `, subCap=${Math.max(0, (hbDeadlineMs - Date.now()) / 1000).toFixed(1)}s` : ''})`,
+      );
       const hbOut = await batchHeartbeatStage2A(cachedHeartbeatReposToCheck, {
         token,
         fetchImpl,
         userAgent: USER_AGENT,
+        deadlineMs: hbDeadlineMs,
       });
       if (hbOut.ok) {
         for (const rk of cachedHeartbeatReposToCheck) {
@@ -1225,34 +1539,31 @@ export async function crawlExperimentalTopics({
           if (headUnchanged) {
             graphqlHeartbeatUnchanged.set(rk, node);
           } else {
-            stage2BQueue.add(rk);
+            stage2BChangedCached.push(rk);
           }
         }
       }
+      logProgress(
+        'Stage 2A-Heartbeat',
+        `done (reqs=${hbOut.requestsMade}, unchanged=${graphqlHeartbeatUnchanged.size}, changed=${stage2BChangedCached.length}, notFound=${graphqlNotFoundKeys.size}, ineligible=${graphqlIneligibleKeys.size}, deadlineHit=${Boolean(hbOut.deadlineExceeded)}, deferred=${hbOut.skippedByDeadline || 0})`,
+      );
     }
 
-    // Stage 2A-Novel (`B=20`, depth-2 Tree) for unseen candidates passing pre-network neg-cache
-    const novelReposForStage2A = [];
-    for (const c of effectiveCandidates) {
-      if (cachedByRepoKey.has(c.key)) continue;
-      const existingNeg = negCache.entries[c.key];
-      if (!ignoreNegCache && !forceRefresh && existingNeg) {
-        const decision = shouldSkipNegativeCache(existingNeg, {
-          nowMs,
-          observedPushedAt: c.repoMeta?.pushed_at || null,
-          validatorVersion: CURRENT_VALIDATOR_VERSION,
-          phase: 'pre-network',
-        });
-        if (decision.skip) continue;
-      }
-      novelReposForStage2A.push(c.fullName);
-    }
-
-    if (novelReposForStage2A.length > 0) {
+    // Stage 2A-Novel (`B=20`, depth-2 Tree) — fresh themes & never-seen repos FIRST, capped neg-cache retries LAST
+    if (novelReposForStage2A.length > 0 && !isStage2BudgetExceeded()) {
+      const novelDeadlineMs =
+        stage2DeadlineMs > 0
+          ? Math.min(stage2DeadlineMs, Date.now() + Math.floor(Math.max(0, stage2DeadlineMs - Date.now()) * 0.6))
+          : 0;
+      logProgress(
+        'Stage 2A-Novel',
+        `start (repos=${novelReposForStage2A.length}, freshThemes=${partitioned.freshThemeCandidates.length}, freshNovel=${partitioned.freshNovelCandidates.length}, negRetries=${partitioned.activeInvalidatedNegRetries.length}${novelDeadlineMs > 0 ? `, subCap=${Math.max(0, (novelDeadlineMs - Date.now()) / 1000).toFixed(1)}s` : ''})`,
+      );
       const novelOut = await batchNovelStage2A(novelReposForStage2A, {
         token,
         fetchImpl,
         userAgent: USER_AGENT,
+        deadlineMs: novelDeadlineMs,
       });
       if (novelOut.ok) {
         for (const fullName of novelReposForStage2A) {
@@ -1272,18 +1583,25 @@ export async function crawlExperimentalTopics({
           if (!triage.pass) {
             graphqlTriageRejected.set(rk, { node, reason: triage.reason });
           } else {
-            stage2BQueue.add(rk);
+            stage2BNovelPassed.push(rk);
           }
         }
       }
+      logProgress(
+        'Stage 2A-Novel',
+        `done (reqs=${novelOut.requestsMade}, passed=${stage2BNovelPassed.length}, rejected=${graphqlTriageRejected.size}, deadlineHit=${Boolean(novelOut.deadlineExceeded)}, deferred=${novelOut.skippedByDeadline || 0})`,
+      );
     }
 
-    // Stage 2B-Inspect (`B=20`) for changed cached repos + triaged novel repos
-    if (stage2BQueue.size > 0) {
-      const inspectOut = await batchInspectStage2B([...stage2BQueue], {
+    // Stage 2B-Inspect (`B=20`) for triaged novel repos (themes/fresh first) + changed cached repos
+    const stage2BList = [...new Set([...stage2BNovelPassed, ...stage2BChangedCached])];
+    if (stage2BList.length > 0 && !isStage2BudgetExceeded()) {
+      logProgress('Stage 2B-Inspect', `start (repos=${stage2BList.length})`);
+      const inspectOut = await batchInspectStage2B(stage2BList, {
         token,
         fetchImpl,
         userAgent: USER_AGENT,
+        deadlineMs: stage2DeadlineMs,
       });
       if (inspectOut.ok) {
         for (const [k, node] of inspectOut.results.entries()) {
@@ -1294,6 +1612,12 @@ export async function crawlExperimentalTopics({
           }
         }
       }
+      logProgress(
+        'Stage 2B-Inspect',
+        `done (reqs=${inspectOut.requestsMade}, resolved=${graphqlStage2BNodes.size}, deadlineHit=${Boolean(inspectOut.deadlineExceeded)}, deferred=${inspectOut.skippedByDeadline || 0})`,
+      );
+    } else if (stage2BList.length > 0) {
+      logProgress('Stage 2B-Inspect', `skipped (Stage 2 deadline already reached; queued=${stage2BList.length})`);
     }
   }
 
@@ -1319,7 +1643,9 @@ export async function crawlExperimentalTopics({
       return candidate.repoMeta;
     }
     if (!restState.disabled && !restState.rateLimited) {
-      const apiRes = await githubApiGetJson(`https://api.github.com/repos/${candidate.fullName}`);
+      const apiRes = await githubApiGetJson(`https://api.github.com/repos/${candidate.fullName}`, {
+        deadlineMs: stage3DeadlineMs,
+      });
       if (apiRes.status === 404) {
         throw new Error(`ERR_REPO_NOT_FOUND: GitHub API returned 404 for ${candidate.fullName}`);
       }
@@ -1391,7 +1717,9 @@ export async function crawlExperimentalTopics({
 
     if (!restState.disabled && !restState.rateLimited && repoId > 0) {
       // Tier 1: Published non-draft, non-prerelease GitHub Release
-      const relRes = await githubApiGetJson(`https://api.github.com/repositories/${repoId}/releases/latest`);
+      const relRes = await githubApiGetJson(`https://api.github.com/repositories/${repoId}/releases/latest`, {
+        deadlineMs: stage3DeadlineMs,
+      });
       if (relRes.ok && relRes.data && !relRes.data.draft && !relRes.data.prerelease) {
         const rel = relRes.data;
         const allowRelease = !candidate.isMonorepo || Boolean(parseSemver(rel.tag_name));
@@ -1399,6 +1727,7 @@ export async function crawlExperimentalTopics({
           const asset = candidate.isMonorepo ? null : selectReleaseTarballAsset(rel.assets);
           const refRes = await githubApiGetJson(
             `https://api.github.com/repositories/${repoId}/commits/${encodeURIComponent(rel.tag_name)}`,
+            { deadlineMs: stage3DeadlineMs },
           );
           if (refRes.ok && refRes.data?.sha) {
             const tarballUrl = asset
@@ -1418,8 +1747,10 @@ export async function crawlExperimentalTopics({
       }
 
       // Tier 2: Pure stable SemVer Git Tags
-      if (!restState.rateLimited) {
-        const tagsRes = await githubApiGetJson(`https://api.github.com/repositories/${repoId}/tags?per_page=30`);
+      if (!restState.rateLimited && !isStage3BudgetExceeded()) {
+        const tagsRes = await githubApiGetJson(`https://api.github.com/repositories/${repoId}/tags?per_page=30`, {
+          deadlineMs: stage3DeadlineMs,
+        });
         if (tagsRes.ok && Array.isArray(tagsRes.data) && tagsRes.data.length > 0) {
           const bestTagName = pickHighestStableSemverTag(tagsRes.data.map((t) => t?.name).filter(Boolean));
           if (bestTagName) {
@@ -1427,7 +1758,9 @@ export async function crawlExperimentalTopics({
             const sha = tagObj?.commit?.sha || '';
             if (/^[0-9a-f]{40}$/i.test(sha)) {
               let publishedAt = nowIso;
-              const commitRes = await githubApiGetJson(`https://api.github.com/repositories/${repoId}/commits/${sha}`);
+              const commitRes = await githubApiGetJson(`https://api.github.com/repositories/${repoId}/commits/${sha}`, {
+                deadlineMs: stage3DeadlineMs,
+              });
               if (commitRes.ok && commitRes.data?.commit?.committer?.date) {
                 publishedAt = commitRes.data.commit.committer.date;
               }
@@ -1447,10 +1780,11 @@ export async function crawlExperimentalTopics({
       }
 
       // Tier 3 (Channel C): Default branch 40-hex Commit SHA
-      if (!restState.rateLimited) {
+      if (!restState.rateLimited && !isStage3BudgetExceeded()) {
         const branch = repoMeta.default_branch || 'main';
         const headRes = await githubApiGetJson(
           `https://api.github.com/repositories/${repoId}/commits/${encodeURIComponent(branch)}`,
+          { deadlineMs: stage3DeadlineMs },
         );
         if (headRes.ok && headRes.data?.sha) {
           const sha = String(headRes.data.sha).toLowerCase();
@@ -1630,7 +1964,7 @@ export async function crawlExperimentalTopics({
     newlyDiscoveredPlugins += 1;
   }
 
-  // Handle cached repos whose Stage-2A heartbeat already resolved unchanged / 404 / ineligible
+  // Flush 0-ms in-memory Stage-2 outcomes BEFORE Stage-3 tarball workers so GraphQL progress is never lost on timeout
   for (const [rk, hbNode] of graphqlHeartbeatUnchanged.entries()) {
     processedRepoKeys.add(rk);
     const list = cachedByRepoKey.get(rk) || [];
@@ -1649,13 +1983,49 @@ export async function crawlExperimentalTopics({
     bumpSkip('ERR_REPO_INELIGIBLE');
   }
   for (const rk of graphqlNotFoundKeys) {
+    if (processedRepoKeys.has(rk)) continue;
+    processedRepoKeys.add(rk);
     if (cachedByRepoKey.has(rk)) {
-      processedRepoKeys.add(rk);
       handle404OnCachedRepo(rk, cachedByRepoKey.get(rk));
+    } else {
+      bumpSkip('ERR_REPO_NOT_FOUND');
+      negCache.entries[rk] = updateNegativeCacheEntry(negCache.entries[rk], {
+        repositoryId: 0,
+        headSha: null,
+        reason: 'ERR_REPO_NOT_FOUND',
+        nowMs,
+      });
     }
+  }
+  for (const [rk, triageRej] of graphqlTriageRejected.entries()) {
+    if (processedRepoKeys.has(rk)) continue;
+    processedRepoKeys.add(rk);
+    const c = candidateByKey.get(rk);
+    bumpSkip(triageRej.reason);
+    negCache.entries[rk] = updateNegativeCacheEntry(negCache.entries[rk], {
+      repositoryId: triageRej.node?.repositoryId || 0,
+      headSha: triageRej.node?.headSha || null,
+      pushedAt: triageRej.node?.pushedAt || null,
+      reason: triageRej.reason,
+      nowMs,
+    });
+    if (Array.isArray(c?.repoMeta?.topics) && c.repoMeta.topics.length > 0) {
+      negReposTopics.push(c.repoMeta.topics);
+    }
+  }
+  for (const c of partitioned.skippedNegCacheCandidates) {
+    if (processedRepoKeys.has(c.key)) continue;
+    processedRepoKeys.add(c.key);
+    bumpSkip('NEG_CACHE_HIT');
+  }
+  for (const c of partitioned.deferredNegCacheCandidates) {
+    if (processedRepoKeys.has(c.key)) continue;
+    processedRepoKeys.add(c.key);
+    bumpSkip('NEG_CACHE_RETRY_CAPPED');
   }
 
   // Enqueue any cached repos whose Stage-2A heartbeat detected a NEW commitSha (even if not in search candidates)
+  const extraHeartbeatCandidates = [];
   for (const [rk, node] of graphqlStage2BNodes.entries()) {
     if (!candidateByKey.has(rk) && cachedByRepoKey.has(rk)) {
       const synth = {
@@ -1670,9 +2040,36 @@ export async function crawlExperimentalTopics({
         priority: 40,
       };
       effectiveCandidates.push(synth);
+      extraHeartbeatCandidates.push(synth);
       candidateByKey.set(rk, synth);
     }
   }
+
+  // Build prioritized Stage-3 download/validation queue:
+  // CLI -> C13-C15/themes (2B-ready first) -> fresh 2B-ready -> updated cached 2B-ready -> fresh non-2B -> retried neg-cache -> remaining cached
+  const stage3BaseList = [...partitioned.prioritizedCandidates, ...extraHeartbeatCandidates].filter(
+    (c) => !processedRepoKeys.has(c.key),
+  );
+  const stage3Rank = (c) => {
+    const isCli = c.priority === 0 || c.discoverySources?.has('cli-repo');
+    if (isCli) return 0;
+    const has2B = graphqlStage2BNodes.has(c.key);
+    const isTheme = isHighPriorityThemeCandidate(c);
+    if (isTheme && has2B) return 1;
+    if (isTheme) return 2;
+    const isFresh = partitioned.freshNovelKeys.has(c.key);
+    if (isFresh && has2B) return 3;
+    const isCached = cachedByRepoKey.has(c.key);
+    if (isCached && has2B) return 4;
+    if (isFresh) return 5;
+    if (has2B) return 6;
+    if (isCached) return 7;
+    return 8;
+  };
+  const stage3Queue = stage3BaseList
+    .map((c, idx) => ({ c, idx, rank: stage3Rank(c) }))
+    .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+    .map((x) => x.c);
 
   async function processCandidate(candidate) {
     if (processedRepoKeys.has(candidate.key)) return;
@@ -1862,9 +2259,23 @@ export async function crawlExperimentalTopics({
       return;
     }
 
+    if (isStage3BudgetExceeded()) {
+      bumpSkip('TIME_BUDGET_DEFERRED');
+      return;
+    }
+
+    const downloadTimeoutMs =
+      stage3DeadlineMs > 0
+        ? Math.min(TARBALL_FETCH_TIMEOUT_MS, Math.max(5_000, stage3DeadlineMs - Date.now()))
+        : TARBALL_FETCH_TIMEOUT_MS;
+
     let tarballBuf;
     try {
-      tarballBuf = await downloadTarballBuffer(snapshot.tarballUrl, { fetchImpl, userAgent: USER_AGENT });
+      tarballBuf = await downloadTarballBuffer(snapshot.tarballUrl, {
+        fetchImpl,
+        userAgent: USER_AGENT,
+        stallTimeoutMs: downloadTimeoutMs,
+      });
     } catch (err) {
       const code = extractErrorCode(err);
       bumpSkip(code);
@@ -1951,27 +2362,32 @@ export async function crawlExperimentalTopics({
     }
   }
 
-  // Gentle bounded concurrency worker pool (respects soft time budget so CI always persists partial progress)
+  // Gentle bounded concurrency worker pool (strictly respects stage3DeadlineMs so CI always persists progress)
+  logProgress(
+    'Stage 3',
+    `start (queue=${stage3Queue.length}, preReused=${reusedCount}, triageRejected=${graphqlTriageRejected.size}, negRetryCapped=${partitioned.deferredNegCacheCandidates.length})`,
+  );
   let cursor = 0;
   let budgetDeferredCount = 0;
   let budgetReachedLogged = false;
-  const workerCount = Math.min(Math.max(1, concurrency), Math.max(1, effectiveCandidates.length));
+  const workerCount = Math.min(Math.max(1, concurrency), Math.max(1, stage3Queue.length));
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
-      while (cursor < effectiveCandidates.length) {
-        if (isTimeBudgetExceeded()) {
+      while (cursor < stage3Queue.length) {
+        if (isStage3BudgetExceeded()) {
           if (!budgetReachedLogged) {
             budgetReachedLogged = true;
-            budgetDeferredCount = Math.max(0, effectiveCandidates.length - cursor);
-            cursor = effectiveCandidates.length;
-            console.log(
-              `[crawl-topics] Soft time budget reached (${Math.round((Date.now() - runStartedAtMs) / 1000)}s); gracefully persisting progress (deferred ${budgetDeferredCount} remaining candidates).`,
+            budgetDeferredCount = Math.max(0, stage3Queue.length - cursor);
+            cursor = stage3Queue.length;
+            logProgress(
+              'Stage 3',
+              `stage3 deadline reached; gracefully persisting progress (deferred=${budgetDeferredCount})`,
             );
           }
           break;
         }
         const idx = cursor++;
-        await processCandidate(effectiveCandidates[idx]);
+        await processCandidate(stage3Queue[idx]);
       }
     }),
   );
@@ -2002,6 +2418,156 @@ export async function crawlExperimentalTopics({
     });
     carryOverReadmeForId(oldEntry.id);
   }
+
+  // Stage 3B: Incremental, budget-safe Track-2 capability schema backfill (`capabilitySchemaVersion < 2`)
+  let capabilityBackfilledPlugins = 0;
+  let capabilityBackfilledRepos = 0;
+  const shouldRunCapabilityBackfill =
+    Boolean(backfillCapabilities) ||
+    (enableSearch && effectiveTimeBudgetMs > 0 && Date.now() < stage3DeadlineMs - 15_000);
+
+  if (shouldRunCapabilityBackfill && !isStage3BudgetExceeded()) {
+    const effectiveCapLimit =
+      Number(maxCapabilityBackfills) > 0
+        ? Math.floor(Number(maxCapabilityBackfills))
+        : backfillCapabilities
+          ? DEFAULT_EXPLICIT_CAPABILITY_BACKFILL_CAP
+          : DEFAULT_AUTO_CAPABILITY_BACKFILL_CAP;
+
+    const groupsByTarball = new Map();
+    for (const entry of discoveredById.values()) {
+      if (Number(entry.capabilitySchemaVersion || 1) >= CURRENT_CAPABILITY_SCHEMA_VERSION) continue;
+      const tarballUrl = entry.distribution?.tarballUrl;
+      if (!tarballUrl) continue;
+      if (explicitRepos.length > 0) {
+        const rk = repoKeyFromUrl(entry.repository?.url);
+        if (!rk || !candidateByKey.has(rk)) continue;
+      }
+      if (!groupsByTarball.has(tarballUrl)) {
+        groupsByTarball.set(tarballUrl, { tarballUrl, entries: [], score: 0, maxStars: 0 });
+      }
+      const g = groupsByTarball.get(tarballUrl);
+      g.entries.push(entry);
+      const badges = Array.isArray(entry.capabilities?.badges) ? entry.capabilities.badges : [];
+      if (badges.includes('lifecycle-hooks')) g.score = Math.max(g.score, 4);
+      else if (badges.includes('sidecar-ui') || badges.includes('mcp-stdio') || badges.includes('mcp-remote')) {
+        g.score = Math.max(g.score, 3);
+      } else if (/theme/i.test(`${entry.id} ${entry.repository?.url || ''}`)) {
+        g.score = Math.max(g.score, 3);
+      }
+      g.maxStars = Math.max(g.maxStars, Number(entry.repository?.stars || 0));
+    }
+
+    const backfillGroups = [...groupsByTarball.values()]
+      .sort((a, b) => b.score - a.score || b.maxStars - a.maxStars || a.tarballUrl.localeCompare(b.tarballUrl))
+      .slice(0, effectiveCapLimit);
+
+    if (backfillGroups.length > 0) {
+      logProgress(
+        'Stage 3B-CapBackfill',
+        `start (groups=${backfillGroups.length}/${groupsByTarball.size}, explicit=${Boolean(backfillCapabilities)})`,
+      );
+      let bfCursor = 0;
+      const bfWorkers = Math.min(Math.max(1, concurrency), backfillGroups.length);
+      await Promise.all(
+        Array.from({ length: bfWorkers }, async () => {
+          while (bfCursor < backfillGroups.length) {
+            if (isStage3BudgetExceeded()) break;
+            const grp = backfillGroups[bfCursor++];
+            const dlTimeoutMs =
+              stage3DeadlineMs > 0
+                ? Math.min(TARBALL_FETCH_TIMEOUT_MS, Math.max(5_000, stage3DeadlineMs - Date.now()))
+                : TARBALL_FETCH_TIMEOUT_MS;
+            let buf;
+            try {
+              buf = await downloadTarballBuffer(grp.tarballUrl, {
+                fetchImpl,
+                userAgent: USER_AGENT,
+                stallTimeoutMs: dlTimeoutMs,
+              });
+            } catch {
+              bumpSkip('CAPABILITY_BACKFILL_DOWNLOAD_FAILED');
+              continue;
+            }
+            let tarInfo;
+            try {
+              tarInfo = await inspectTarGzStream(buf, { allowExternalSymlinks: true });
+            } catch {
+              bumpSkip('CAPABILITY_BACKFILL_INSPECT_FAILED');
+              continue;
+            }
+            let groupUpdated = false;
+            for (const entry of grp.entries) {
+              const normRoot = normalizeRelPosix(entry.repository?.pluginRoot || '.');
+              try {
+                const inspected = validatePluginTarball(buf, {
+                  pluginRoot: normRoot,
+                  allowScopedName: true,
+                  allowExternalSymlinks: true,
+                  fallbackVersion: entry.gitTag || entry.version || '',
+                  requireSelfContained: false,
+                  lenientManifest: true,
+                  requireAntigravityComponent: false,
+                  fallbackDescription: String(entry.description?.en || entry.description?.zh || ''),
+                  fallbackName: entry.canonicalName || '',
+                  tarInfo,
+                });
+                let nextTaxonomy = entry.taxonomy;
+                const newBadges = Array.isArray(inspected.capabilities?.badges) ? inspected.capabilities.badges : [];
+                if (
+                  newBadges.includes('native-theme') &&
+                  (!Array.isArray(entry.taxonomy?.categories) ||
+                    entry.taxonomy.categories[0] !== 'ui-themes' ||
+                    !Array.isArray(entry.taxonomy?.tags) ||
+                    !entry.taxonomy.tags.includes('native-theme'))
+                ) {
+                  const reInferred = inferPluginTaxonomy({
+                    id: entry.id,
+                    canonicalName: entry.canonicalName,
+                    displayName: entry.displayName,
+                    description: entry.description,
+                    capabilities: inspected.capabilities,
+                    existingCategories: entry.taxonomy?.categories || [],
+                    existingTags: entry.taxonomy?.tags || [],
+                    readmeText: inspected.readmeMarkdown || '',
+                    skillDescriptions: inspected.skillDescriptions || [],
+                  });
+                  nextTaxonomy = {
+                    categories: reInferred.categories,
+                    tags: reInferred.tags,
+                    platforms: entry.taxonomy?.platforms?.length
+                      ? entry.taxonomy.platforms
+                      : ['win32', 'darwin', 'linux'],
+                    taxonomyVersion: reInferred.taxonomyVersion || TAXONOMY_VERSION,
+                  };
+                }
+                discoveredById.set(entry.id, {
+                  ...entry,
+                  capabilities: inspected.capabilities,
+                  capabilitySchemaVersion: CURRENT_CAPABILITY_SCHEMA_VERSION,
+                  taxonomy: nextTaxonomy,
+                });
+                capabilityBackfilledPlugins += 1;
+                groupUpdated = true;
+              } catch {
+                bumpSkip('CAPABILITY_BACKFILL_VALIDATE_FAILED');
+              }
+            }
+            if (groupUpdated) capabilityBackfilledRepos += 1;
+          }
+        }),
+      );
+      logProgress(
+        'Stage 3B-CapBackfill',
+        `done (repos=${capabilityBackfilledRepos}, plugins=${capabilityBackfilledPlugins}, deadlineHit=${isStage3BudgetExceeded()})`,
+      );
+    }
+  }
+
+  logProgress(
+    'Stage 3',
+    `done (newRepos=${newlyValidatedRepos}, newPlugins=${newlyDiscoveredPlugins}, reused=${reusedCount}, capBackfilled=${capabilityBackfilledPlugins}, deferred=${budgetDeferredCount})`,
+  );
 
   // Stage 4: 3-Layer Fork, Mirror & Near-Duplicate Deduplication
   const preDedupPlugins = [...discoveredById.values()]
@@ -2071,6 +2637,10 @@ export async function crawlExperimentalTopics({
   }
 
   // Persist Storage-Split Track-2 cache (ZERO bulky inline READMEs!), Neg-Cache v2, and compact fingerprints
+  logProgress(
+    'Persist',
+    `writing state (plugins=${discoveredPlugins.length}, negCache=${Object.keys(prunedNegEntries).length}, fingerprints=${Object.keys(finalFingerprints).length})`,
+  );
   writeFileSync(
     cachePath,
     `${JSON.stringify(
@@ -2097,8 +2667,17 @@ export async function crawlExperimentalTopics({
     'utf8',
   );
 
+  const nativeThemeCount = discoveredPlugins.filter((p) =>
+    Array.isArray(p.capabilities?.badges) && p.capabilities.badges.includes('native-theme'),
+  ).length;
+
+  logProgress(
+    'Persist',
+    `done (total=${discoveredPlugins.length}, nativeThemes=${nativeThemeCount}, newPlugins=${newlyDiscoveredPlugins}, reused=${reusedCount}, capBackfilled=${capabilityBackfilledPlugins}, dedupCollapsed=${dedupOut.collapsed.length})`,
+  );
+
   console.log(
-    `[crawl-topics] Summary: candidates=${effectiveCandidates.length}, total=${discoveredPlugins.length}, newPlugins=${newlyDiscoveredPlugins}, reused=${reusedCount}, dedupCollapsed=${dedupOut.collapsed.length}, skipped=${JSON.stringify(sortRecordKeys(skipStats))}`,
+    `[crawl-topics] Summary: candidates=${effectiveCandidates.length}, total=${discoveredPlugins.length}, newPlugins=${newlyDiscoveredPlugins}, reused=${reusedCount}, capabilityBackfilled=${capabilityBackfilledPlugins}, nativeThemes=${nativeThemeCount}, dedupCollapsed=${dedupOut.collapsed.length}, skipped=${JSON.stringify(sortRecordKeys(skipStats))}`,
   );
 
   return {
@@ -2106,6 +2685,8 @@ export async function crawlExperimentalTopics({
     discovered: discoveredPlugins.length,
     newPlugins: newlyDiscoveredPlugins,
     reused: reusedCount,
+    capabilityBackfilled: capabilityBackfilledPlugins,
+    nativeThemes: nativeThemeCount,
     dedupCollapsed: dedupOut.collapsed.length,
     skipped: sortRecordKeys(skipStats),
   };

@@ -1117,17 +1117,34 @@ export async function resolveRepoSnapshotZeroQuota(
  */
 export async function fetchAggregatorCandidates(
   aggregator,
-  { fetchImpl = fetch, userAgent = 'agy-market-topic-crawler/1.4' } = {},
+  { fetchImpl = fetch, userAgent = 'agy-market-topic-crawler/1.4', deadlineMs = 0, nowFn = () => Date.now() } = {},
 ) {
   const results = new Map();
   let headSha = null;
   let defaultBranch = 'main';
+  let deadlineExceeded = false;
+  const effectiveDeadlineMs = Number(deadlineMs) > 0 ? Number(deadlineMs) : 0;
+  const cappedTimeout = () =>
+    effectiveDeadlineMs > 0
+      ? Math.max(500, Math.min(AGGREGATOR_FETCH_TIMEOUT_MS, effectiveDeadlineMs - nowFn()))
+      : AGGREGATOR_FETCH_TIMEOUT_MS;
+
+  if (effectiveDeadlineMs > 0 && nowFn() >= effectiveDeadlineMs) {
+    return {
+      aggregatorId: aggregator.id,
+      repo: aggregator.repo,
+      headSha,
+      defaultBranch,
+      deadlineExceeded: true,
+      candidates: [],
+    };
+  }
 
   try {
     const refsRes = await fetchWithLimit(
       `https://github.com/${aggregator.repo}.git/info/refs?service=git-upload-pack`,
       {
-        timeoutMs: AGGREGATOR_FETCH_TIMEOUT_MS,
+        timeoutMs: cappedTimeout(),
         maxBytes: MAX_AGGREGATOR_DOC_BYTES,
         headers: { 'User-Agent': 'git/2.43.0' },
         fetchImpl,
@@ -1145,12 +1162,16 @@ export async function fetchAggregatorCandidates(
   const refPin = headSha || defaultBranch;
 
   for (const relFile of aggregator.files || []) {
+    if (effectiveDeadlineMs > 0 && nowFn() >= effectiveDeadlineMs) {
+      deadlineExceeded = true;
+      break;
+    }
     const safeFile = normalizeRelPosix(relFile);
     if (!safeFile || safeFile === '.' || safeFile.includes('..') || safeFile.startsWith('/')) continue;
     const rawUrl = `https://raw.githubusercontent.com/${aggregator.repo}/${encodeURIComponent(refPin)}/${safeFile}`;
     try {
       const docRes = await fetchWithLimit(rawUrl, {
-        timeoutMs: AGGREGATOR_FETCH_TIMEOUT_MS,
+        timeoutMs: cappedTimeout(),
         maxBytes: MAX_AGGREGATOR_DOC_BYTES,
         headers: { 'User-Agent': userAgent },
         fetchImpl,
@@ -1201,6 +1222,7 @@ export async function fetchAggregatorCandidates(
     repo: aggregator.repo,
     headSha,
     defaultBranch,
+    deadlineExceeded,
     candidates: [...results.values()].map((c) => ({
       fullName: c.fullName,
       explicitSubpaths: [...c.explicitSubpaths].sort(),

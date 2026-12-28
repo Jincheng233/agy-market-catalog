@@ -4,6 +4,17 @@ on:
   schedule:
     - cron: '45 */6 * * *'
   workflow_dispatch:
+    inputs:
+      time_budget_min:
+        description: 'Soft time budget in minutes for crawl-topics.mjs (default 18)'
+        required: false
+        default: '18'
+        type: string
+      backfill_capabilities:
+        description: 'Re-scan cached Track-2 plugins with capabilitySchemaVersion < 2 within Stage 3 budget'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -15,7 +26,7 @@ concurrency:
 jobs:
   crawl-topics:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,8 +46,19 @@ jobs:
       - name: Crawl multi-source GitHub topics, code signals & aggregators and rebuild catalog
         env:
           GITHUB_TOKEN: ${{ secrets.CATALOG_CRAWLER_TOKEN || secrets.GITHUB_TOKEN }}
+          TIME_BUDGET_MIN: ${{ inputs.time_budget_min || '18' }}
+          BACKFILL_CAPABILITIES: ${{ inputs.backfill_capabilities }}
         run: |
-          node scripts/crawl-topics.mjs --time-budget-min=18 --seed-readmes-dir=.tmp/gh-pages-seed/readmes --out-readmes-dir=dist/readmes
+          BUDGET="${TIME_BUDGET_MIN:-18}"
+          if ! printf '%s' "$BUDGET" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
+            echo "Invalid time_budget_min '${BUDGET}'; falling back to 18"
+            BUDGET="18"
+          fi
+          CRAWL_ARGS="--time-budget-min=${BUDGET} --seed-readmes-dir=.tmp/gh-pages-seed/readmes --out-readmes-dir=dist/readmes"
+          if [ "${BACKFILL_CAPABILITIES}" = "true" ]; then
+            CRAWL_ARGS="${CRAWL_ARGS} --backfill-capabilities"
+          fi
+          node scripts/crawl-topics.mjs $CRAWL_ARGS
           node scripts/build-catalog.mjs --seed-readmes-dir=.tmp/gh-pages-seed/readmes --gc-icons
 
       - name: Commit updated Track-2 state & sanitized icons to main (with rebase retry)

@@ -787,6 +787,7 @@ export class CodeSearchPacer {
     maxPagesPerRun = 45,
     maxSleepMs = 70_000,
     maxRateLimitRetries = 1,
+    deadlineMs = 0,
     sleepImpl = sleepDefault,
     nowFn = () => Date.now(),
   } = {}) {
@@ -795,6 +796,7 @@ export class CodeSearchPacer {
     this.maxPagesPerRun = Math.max(0, Math.floor(maxPagesPerRun));
     this.maxSleepMs = Math.max(1000, maxSleepMs);
     this.maxRateLimitRetries = Math.max(0, Math.floor(maxRateLimitRetries));
+    this.deadlineMs = Number(deadlineMs) > 0 ? Number(deadlineMs) : 0;
     this.sleepImpl = sleepImpl;
     this.nowFn = nowFn;
 
@@ -807,8 +809,15 @@ export class CodeSearchPacer {
     this.sleepsPerformed = 0;
   }
 
+  isDeadlineExceeded(extraMs = 0) {
+    return this.deadlineMs > 0 && this.nowFn() + Math.max(0, extraMs) >= this.deadlineMs;
+  }
+
   async waitForSlot() {
     const now = this.nowFn();
+    if (this.deadlineMs > 0 && now >= this.deadlineMs) {
+      return false;
+    }
     let waitMs = 0;
     if (this.lastRequestAtMs > 0) {
       const elapsed = now - this.lastRequestAtMs;
@@ -820,9 +829,14 @@ export class CodeSearchPacer {
       waitMs = Math.max(waitMs, this.resetAtMs - now + this.resetPadMs);
     }
     if (waitMs > 0) {
+      const boundedWait = Math.min(this.maxSleepMs, waitMs);
+      if (this.deadlineMs > 0 && now + boundedWait >= this.deadlineMs) {
+        return false;
+      }
       this.sleepsPerformed += 1;
-      await this.sleepImpl(Math.min(this.maxSleepMs, waitMs));
+      await this.sleepImpl(boundedWait);
     }
+    return !(this.deadlineMs > 0 && this.nowFn() >= this.deadlineMs);
   }
 
   /**
@@ -837,20 +851,30 @@ export class CodeSearchPacer {
     if (this.disabled) {
       return { ok: false, skipped: true, disabled: true, status: 403, reason: this.disabledReason, data: null };
     }
+    if (this.isDeadlineExceeded()) {
+      return { ok: false, skipped: true, disabled: false, status: 0, reason: 'TIME_BUDGET_EXCEEDED', data: null };
+    }
     if (this.requestsMade >= this.maxPagesPerRun) {
       return { ok: false, skipped: true, disabled: false, status: 0, reason: 'MAX_PAGES_PER_RUN', data: null };
     }
 
     for (let attempt = 0; attempt <= this.maxRateLimitRetries; attempt++) {
-      await this.waitForSlot();
+      const slotReady = await this.waitForSlot();
+      if (!slotReady) {
+        return { ok: false, skipped: true, disabled: false, status: 0, reason: 'TIME_BUDGET_EXCEEDED', data: null };
+      }
       this.lastRequestAtMs = this.nowFn();
       this.requestsMade += 1;
+      const effectiveTimeoutMs =
+        this.deadlineMs > 0
+          ? Math.max(500, Math.min(timeoutMs, this.deadlineMs - this.lastRequestAtMs))
+          : timeoutMs;
 
       let res;
       try {
         res = await fetchImpl(url, {
           headers,
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: AbortSignal.timeout(effectiveTimeoutMs),
         });
       } catch (err) {
         return { ok: false, status: 0, disabled: false, rateLimited: false, error: String(err?.message || err), data: null };
@@ -910,9 +934,21 @@ export class CodeSearchPacer {
         }
         this.remaining = 0;
         this.resetAtMs = now + sleepMs;
+        const boundedSleep = Math.min(this.maxSleepMs, sleepMs);
+        if (this.deadlineMs > 0 && now + boundedSleep >= this.deadlineMs) {
+          return {
+            ok: false,
+            skipped: true,
+            status: res.status,
+            disabled: false,
+            rateLimited: true,
+            reason: 'TIME_BUDGET_EXCEEDED',
+            data: null,
+          };
+        }
         if (attempt < this.maxRateLimitRetries && this.requestsMade < this.maxPagesPerRun) {
           this.sleepsPerformed += 1;
-          await this.sleepImpl(Math.min(this.maxSleepMs, sleepMs));
+          await this.sleepImpl(boundedSleep);
           continue;
         }
         return { ok: false, status: res.status, disabled: false, rateLimited: true, data: null };
@@ -1085,21 +1121,33 @@ export async function discoverFromNpmSearch({
   size = 100,
   fetchImpl = fetch,
   timeoutMs = 10_000,
+  deadlineMs = 0,
+  nowFn = () => Date.now(),
   userAgent = 'agy-market-catalog-discovery/1.6',
 } = {}) {
   const byRepo = new Map();
   const errors = [];
   let queriesRun = 0;
+  let deadlineExceeded = false;
+  const effectiveDeadlineMs = Number(deadlineMs) > 0 ? Number(deadlineMs) : 0;
 
   for (const term of Array.isArray(queries) ? queries : []) {
+    if (effectiveDeadlineMs > 0 && nowFn() >= effectiveDeadlineMs) {
+      deadlineExceeded = true;
+      break;
+    }
     const q = String(term || '').trim();
     if (!q) continue;
     queriesRun += 1;
     const url = `https://registry.npmjs.org/-/v1/search?text=${encodeURIComponent(q)}&size=${Math.min(250, Math.max(1, size))}`;
+    const effectiveTimeoutMs =
+      effectiveDeadlineMs > 0
+        ? Math.max(500, Math.min(timeoutMs, effectiveDeadlineMs - nowFn()))
+        : timeoutMs;
     try {
       const res = await fetchImpl(url, {
         headers: { Accept: 'application/json', 'User-Agent': userAgent },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(effectiveTimeoutMs),
       });
       if (!res.ok) {
         errors.push({ query: q, status: res.status });
@@ -1139,6 +1187,7 @@ export async function discoverFromNpmSearch({
   return {
     candidates: [...byRepo.values()].sort((a, b) => a.key.localeCompare(b.key)),
     queriesRun,
+    deadlineExceeded,
     errors,
   };
 }

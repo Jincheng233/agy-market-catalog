@@ -66,7 +66,7 @@ export const NOVEL_STAGE2A_EXCLUDED_DIRS = new Set([
 const GITHUB_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const GITHUB_REPO_RE = /^[A-Za-z0-9._-]+$/;
 const AGY_NAME_RE = /(?:antigravity|^agy-)/i;
-const AGY_PLUGIN_TOPIC_RE = /^antigravity-plugins?$/i;
+const AGY_PLUGIN_TOPIC_RE = /^antigravity-(?:plugins?|themes?)$/i;
 
 /**
  * Normalizes a repository specifier (`"owner/repo"`, `{ owner, repo }`, `{ fullName }`, `{ repoFullName }`)
@@ -315,6 +315,9 @@ async function executeAdaptiveGraphqlBatches(
     fetchImpl = fetch,
     timeoutMs = 20_000,
     userAgent = DEFAULT_GRAPHQL_USER_AGENT,
+    deadlineMs = 0,
+    nowFn = () => Date.now(),
+    label = 'graphql',
     buildPayload,
     onChunkData,
     onChunkFailed,
@@ -326,6 +329,8 @@ async function executeAdaptiveGraphqlBatches(
     rateLimit: null,
     rateLimited: false,
     authFailed: false,
+    deadlineExceeded: false,
+    skippedByDeadline: 0,
     batchHalvings: 0,
     errors: [],
   };
@@ -346,12 +351,32 @@ async function executeAdaptiveGraphqlBatches(
   }
   queue.reverse();
 
+  const effectiveDeadlineMs = Number(deadlineMs) > 0 ? Number(deadlineMs) : 0;
+
   while (queue.length > 0) {
     if (stats.rateLimited || stats.authFailed) break;
+    if (effectiveDeadlineMs > 0 && nowFn() >= effectiveDeadlineMs) {
+      stats.deadlineExceeded = true;
+      stats.skippedByDeadline = queue.reduce((sum, ch) => sum + ch.length, 0);
+      process.stdout.write(
+        `[graphql-batch] ${label} deadline reached after ${stats.requestsMade} request(s) (${stats.skippedByDeadline} item(s) deferred); returning partial results.\n`,
+      );
+      break;
+    }
     const chunk = queue.pop();
     const { query, variables } = buildPayload(chunk);
+    const effectiveTimeoutMs =
+      effectiveDeadlineMs > 0
+        ? Math.max(250, Math.min(timeoutMs, effectiveDeadlineMs - nowFn()))
+        : timeoutMs;
     stats.requestsMade += 1;
-    const resp = await postGraphql(query, variables, { token, endpoint, fetchImpl, timeoutMs, userAgent });
+    const resp = await postGraphql(query, variables, {
+      token,
+      endpoint,
+      fetchImpl,
+      timeoutMs: effectiveTimeoutMs,
+      userAgent,
+    });
 
     if (resp.authFailed) {
       stats.authFailed = true;
@@ -490,6 +515,8 @@ export async function batchHeartbeatStage2A(
     fetchImpl = fetch,
     timeoutMs = 20_000,
     userAgent = DEFAULT_GRAPHQL_USER_AGENT,
+    deadlineMs = 0,
+    nowFn = () => Date.now(),
   } = {},
 ) {
   const specs = dedupeRepoSpecs(repos);
@@ -505,6 +532,9 @@ export async function batchHeartbeatStage2A(
     fetchImpl,
     timeoutMs,
     userAgent,
+    deadlineMs,
+    nowFn,
+    label: 'Stage2A-Heartbeat',
     buildPayload: buildHeartbeatQuery,
     onChunkData: (chunk, data, errorsByAlias) => {
       for (let i = 0; i < chunk.length; i++) {
@@ -669,6 +699,8 @@ export async function batchNovelStage2A(
     fetchImpl = fetch,
     timeoutMs = 20_000,
     userAgent = DEFAULT_GRAPHQL_USER_AGENT,
+    deadlineMs = 0,
+    nowFn = () => Date.now(),
   } = {},
 ) {
   const specs = dedupeRepoSpecs(repos);
@@ -684,6 +716,9 @@ export async function batchNovelStage2A(
     fetchImpl,
     timeoutMs,
     userAgent,
+    deadlineMs,
+    nowFn,
+    label: 'Stage2A-Novel',
     buildPayload: buildNovelStage2AQuery,
     onChunkData: (chunk, data, errorsByAlias) => {
       for (let i = 0; i < chunk.length; i++) {
@@ -969,6 +1004,8 @@ export async function batchInspectStage2B(
     fetchImpl = fetch,
     timeoutMs = 25_000,
     userAgent = DEFAULT_GRAPHQL_USER_AGENT,
+    deadlineMs = 0,
+    nowFn = () => Date.now(),
   } = {},
 ) {
   const specs = dedupeRepoSpecs(repos);
@@ -984,6 +1021,9 @@ export async function batchInspectStage2B(
     fetchImpl,
     timeoutMs,
     userAgent,
+    deadlineMs,
+    nowFn,
+    label: 'Stage2B-Inspect',
     buildPayload: buildInspectStage2BQuery,
     onChunkData: (chunk, data, errorsByAlias) => {
       for (let i = 0; i < chunk.length; i++) {
@@ -1266,6 +1306,8 @@ export async function batchAuthorExpansion(
     fetchImpl = fetch,
     timeoutMs = 20_000,
     userAgent = DEFAULT_GRAPHQL_USER_AGENT,
+    deadlineMs = 0,
+    nowFn = () => Date.now(),
   } = {},
 ) {
   const cleanOwners = [];
@@ -1292,6 +1334,9 @@ export async function batchAuthorExpansion(
     fetchImpl,
     timeoutMs,
     userAgent,
+    deadlineMs,
+    nowFn,
+    label: 'AuthorSnowball',
     buildPayload: (chunk) => buildAuthorExpansionQuery(chunk, Math.min(50, Math.max(1, reposPerOwner))),
     onChunkData: (chunk, data, errorsByAlias) => {
       for (let i = 0; i < chunk.length; i++) {
@@ -1480,6 +1525,8 @@ export async function batchTrack1DualLookup(
     fetchImpl = fetch,
     timeoutMs = 25_000,
     userAgent = DEFAULT_GRAPHQL_USER_AGENT,
+    deadlineMs = 0,
+    nowFn = () => Date.now(),
   } = {},
 ) {
   const prepared = [];
@@ -1510,6 +1557,9 @@ export async function batchTrack1DualLookup(
     fetchImpl,
     timeoutMs,
     userAgent,
+    deadlineMs,
+    nowFn,
+    label: 'Track1DualLookup',
     buildPayload: buildTrack1DualLookupQuery,
     onChunkData: (chunk, data, errorsByAlias) => {
       const nodesByNodeId = new Map();
