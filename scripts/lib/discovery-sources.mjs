@@ -352,6 +352,13 @@ function normalizeManifestTailToPluginRoot(safeSubpath, mode) {
   if (nestedSidecar) {
     return normalizeRelPosix(nestedSidecar[1]);
   }
+  if (/^themes\/[^/]+\.json$/i.test(norm)) {
+    return '.';
+  }
+  const nestedTheme = /^(.+)\/themes\/[^/]+\.json$/i.exec(norm);
+  if (nestedTheme) {
+    return normalizeRelPosix(nestedTheme[1]);
+  }
   if (mode === 'blob') {
     // Non-manifest blob links (e.g. /blob/main/README.md) still reference the repo without a bogus pluginRoot
     return null;

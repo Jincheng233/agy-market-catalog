@@ -19,12 +19,13 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, '..');
 const DEPRECATED_GONE_MIN_STRIKES = 3;
 const DEPRECATED_GONE_MIN_ELAPSED_MS = 72 * 3_600_000; // 72 hours
+const NON_ESCALATING_BADGES = new Set(['declarative-only', 'native-theme']);
 
 export function hasCapabilityExpansion(prevCapabilities, nextCapabilities) {
   if (!prevCapabilities) return false;
   const prevBadges = new Set(prevCapabilities.badges || []);
   for (const b of nextCapabilities?.badges || []) {
-    if (b !== 'declarative-only' && !prevBadges.has(b)) return true;
+    if (!NON_ESCALATING_BADGES.has(b) && !prevBadges.has(b)) return true;
   }
   const prevDomains = new Set(prevCapabilities.mcpRemoteDomains || []);
   for (const d of nextCapabilities?.mcpRemoteDomains || []) {

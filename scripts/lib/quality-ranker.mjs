@@ -35,7 +35,8 @@ const HIGH_RISK_SHELL_PATTERNS = [
   },
 ];
 
-const CRITICAL_PATCH_BADGES = new Set(['lifecycle-hooks', 'mcp-stdio']);
+const CRITICAL_PATCH_BADGES = new Set(['lifecycle-hooks', 'mcp-stdio', 'scheduled-automation']);
+const NON_ESCALATING_BADGES = new Set(['declarative-only', 'native-theme']);
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -150,8 +151,11 @@ export function computeQualityScore(
       : badges.some(
           (b) =>
             b === 'sidecar-ui' ||
+            b === 'scheduled-automation' ||
+            b === 'native-theme' ||
             b === 'mcp-stdio' ||
             b === 'mcp-remote' ||
+            b === 'mcp-app' ||
             b === 'declarative-only' ||
             b === 'lifecycle-hooks',
         );
@@ -347,7 +351,7 @@ export function computeCapabilityDiff(
   const next = nextCaps || {};
 
   const prevBadges = new Set(prev.badges || []);
-  const addedBadges = [...new Set(next.badges || [])].filter((b) => b !== 'declarative-only' && !prevBadges.has(b));
+  const addedBadges = [...new Set(next.badges || [])].filter((b) => !NON_ESCALATING_BADGES.has(b) && !prevBadges.has(b));
 
   const prevDomains = new Set((prev.mcpRemoteDomains || []).map((d) => String(d).toLowerCase()));
   const addedRemoteDomains = [...new Set((next.mcpRemoteDomains || []).map((d) => String(d).toLowerCase()))].filter(

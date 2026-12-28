@@ -712,6 +712,9 @@ export const VALIDATED_CODE_SEARCH_QUERIES = Object.freeze([
   { id: 'C6b-custom-uri', tier: 'S1', query: 'filename:SKILL.md "customization://"', maxPages: 3 },
   { id: 'C7-hooks', tier: 'S1', query: 'filename:hooks.json "antigravity"', maxPages: 2 },
   { id: 'C8-mcp', tier: 'S1', query: 'filename:mcp_config.json "antigravity"', maxPages: 2 },
+  { id: 'C13-theme-seeds', tier: 'S1', query: 'path:themes extension:json "seeds" "wallpapers"', maxPages: 3 },
+  { id: 'C14-theme-palette', tier: 'S1', query: 'path:themes extension:json "seeds" "primaryForeground"', maxPages: 2 },
+  { id: 'C15-theme-chatcol', tier: 'S1', query: 'path:themes extension:json "wallpapers" "chatColumn"', maxPages: 2 },
   // Tier S2: Broad structural signals (pre-screened via Stage 2B GraphQL blobs)
   { id: 'C9-prompts', tier: 'S2', query: 'filename:plugin.json "suggestedPrompts"', maxPages: 3 },
   { id: 'C10-plugin-agy', tier: 'S2', query: 'filename:plugin.json "antigravity"', maxPages: 4 },

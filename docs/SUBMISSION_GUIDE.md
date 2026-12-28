@@ -35,22 +35,24 @@
 
 ### Step 1：准备你的插件仓库与 `plugin.json`
 
-一个规范的 Antigravity 插件仓库通常包含以下文件（按需保留你用到的目录即可，清单放在 `plugin.json` 或 `.antigravity-plugin/plugin.json` 均可）：
+一个规范的 Antigravity 插件仓库通常包含以下文件（按需保留你用到的目录即可；若同时存在 `.antigravity-plugin/plugin.json` 与根目录 `plugin.json`，按 Antigravity 官方规则 **`.antigravity-plugin/plugin.json` 优先**）：
 
 ```text
 my-agy-plugin/
-├── plugin.json                        # 【必填】Antigravity 官方 v1 15 字段原生清单（亦支持 .antigravity-plugin/plugin.json）
+├── plugin.json                        # 【必填】Antigravity 官方 v1 15 字段原生清单（.antigravity-plugin/plugin.json 优先于根目录 plugin.json）
 ├── assets/
 │   └── logo.svg                       # 【推荐】插件图标（须为包内相对路径，<= 2 MB）
 ├── README.md                          # 【推荐】主说明文档
 ├── README.zh-CN.md                    # 【推荐】若主 README 为英文，附此文件可在市场直接展示中文详情
 ├── agy-market.json                    # 【可选】市场伴随扩展配置（多分类、标签、preservePaths 等）
-├── skills/<skill-name>/SKILL.md       # 【按需】声明式技能
+├── themes/<theme-id>.json             # 【按需】Antigravity 原生 UI 主题（JSONC <= 64 KiB，最多 32 个；支持相对路径 SVG/WebP/PNG/JPG 壁纸）
+├── skills/<skill-name>/SKILL.md       # 【按需】声明式技能（亦支持 plugin.json.skills 声明额外相对目录）
 ├── rules/*.md                         # 【按需】全局规则（单文件 <= 24,000 字节）
-├── agents/*.md                        # 【按需】自定义 Subagent
-├── sidecars/<id>/sidecar.json         # 【按需】Sidebar 侧边栏可视化面板
-├── mcp_config.json                    # 【按需】本地 Stdio 或远程 HTTPS MCP 服务
-└── hooks.json                         # 【按需】生命周期钩子
+├── agents/<name>.md                   # 【按需】自定义 Subagent（亦支持 agents/<name>/agent.md 目录布局）
+├── sidecars/<id>/sidecar.json         # 【按需】Sidebar 侧边栏可视化面板或 `"builtin": "schedule"` 定时自动化
+├── mcp_config.json                    # 【按需】本地 Stdio / 远程 HTTPS MCP 服务（支持 MCP Apps）
+├── mcp.json                           # 【按需】Agent Plugins 1.0.0 / 1.1.0 可移植 MCP 清单（可配 com.google.antigravity/mcp_config.json 叠加层）
+└── hooks.json                         # 【按需】生命周期钩子（兼容原生具名钩子组与 Agent Plugins 1.1.0 可移植 hooks 格式）
 ```
 
 #### 1.1 编写 `plugin.json`（官方 v1 15 字段白名单）
@@ -161,11 +163,16 @@ AGY Market 的安装器直接从 GitHub Release 流式下载并校验 `sha256`�
 2. **Sidebar 侧边栏插件（`sidecars/<id>/sidecar.json`）**：
    - **必须先在本地或 CI 完成前端构建**，确保 `sidecar.json` 中 `ui_config.views[].path` 指向的静态页面（例如 `sidecars/<id>/index.html`）已真实存在于发布包中，否则自包含校验会报 `ERR_UNBUILT_SOURCE_ARCHIVE`。
    - 如果后端启动脚本只依赖 Node.js `>= 22` 原生 API，直接打包即可；如果使用了第三方 npm 运行时依赖，请先用 esbuild/rollup 等打成单文件，或将精简后的运行时产物一起打入 `.tar.gz`（安装时客户端**不会**执行 `npm install`）。
-3. **MCP 服务插件（`mcp_config.json` — Python / Rust / Go / Node / 远程 HTTPS）**：
+3. **MCP 服务插件（`mcp_config.json` / Agent Plugins 1.0.0 & 1.1.0 `mcp.json` — Python / Rust / Go / Node / 远程 HTTPS / MCP Apps）**：
    - **本地 Stdio MCP**：将可直接运行的脚本或预编译产物一并打入 `.tar.gz` 资产即可（支持任意语言，无需 npm）。
    - **远程 HTTPS MCP**：在 `mcp_config.json` 中填写 `serverUrl` / `url` / `httpUrl`（`https://...`），目录会自动透明展示目标域名。
+   - **Agent Plugins 1.0.0 / 1.1.0 可移植格式**：若 `plugin.json` 的 `$schema` 声明了 `https://agent-plugins.org/schemas/1.0.0/plugin.schema.json` 或 `1.1.0`，目录支持根目录 `mcp.json`、可选叠加层 `com.google.antigravity/mcp_config.json` 与 1.1.0 可移植 `hooks.json`（含 `UserPromptSubmit` 等事件）。
+   - **MCP Apps 与宿主审核提示**：包含 `text/html;profile=mcp-app`、`ui://` 或 `com.google.antigravity/ui` 的 MCP 插件会自动标注 `mcp-app` 徽章；声明 MCP `variables` 或 Sidecar `agent_permissions` / `arguments` 的插件会自动记录 `capabilities.reviewReasons` 并在客户端提示用户于 **Plugins > Installed** 完成审核启用。
    - **MCP 键名避坑**：Antigravity 会把服务注册为 `<plugin>_<server>`，但为防止冲突，目录门禁禁止使用以下 **12 个裸通用服务键名**：
      `search`、`db`、`database`、`filesystem`、`fs`、`fetch`、`http`、`git`、`shell`、`default`、`server`、`mcp`。请改用更有辨识度的键名（例如 `fast`、`context`、`myplugin_core`）。
+4. **原生主题插件（`themes/*.json`）与定时自动化（`"builtin": "schedule"`）**：
+   - **`themes/<id>.json`**：支持 JSONC（单文件 `<= 64 KiB`，最多 `32` 个按 `id` 排序），自动标注 `native-theme` 徽章、提取色板预览并归类至 `ui-themes`。若引用 `wallpapers`，必须为包内相对路径（禁止 `https://`、`..`、绝对路径与 `.gif`），其中 `.svg <= 512 KiB`（严禁 XXE/XSS）且 `.webp`/`.png`/`.jpg`/`.jpeg <= 4 MiB`。
+   - **定时自动化 Sidecar**：`sidecars/<id>/sidecar.json` 使用 `"builtin": "schedule"` 时自动标注 `scheduled-automation`（若同时提供 Web UI 则并存 `sidecar-ui`）。
 
 #### 2.2 打包与发布命令示例
 

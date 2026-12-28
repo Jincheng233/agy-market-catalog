@@ -463,7 +463,10 @@ function flattenDescription(description) {
 
 function deriveBadgeTags(badges) {
   const tags = [];
+  if (badges.includes('native-theme')) tags.push('native-theme');
   if (badges.includes('sidecar-ui')) tags.push('sidebar');
+  if (badges.includes('scheduled-automation')) tags.push('automation');
+  if (badges.includes('mcp-app')) tags.push('mcp-app');
   if (badges.includes('mcp-stdio') || badges.includes('mcp-remote')) tags.push('mcp');
   if (badges.includes('lifecycle-hooks')) tags.push('hooks');
   if (badges.includes('declarative-only')) tags.push('skills');
@@ -620,11 +623,12 @@ export function inferPluginTaxonomy({
 
   // 1. Respect explicit upstream non-`other` companion categories when provided.
   if (explicitExistingCategories.length > 0) {
+    const nativeThemeTag = badges.includes('native-theme') ? ['native-theme'] : [];
     const mergedTags = curated
-      ? normalizeTags([...cleanExistingTags, ...curated.tags])
+      ? normalizeTags([...nativeThemeTag, ...cleanExistingTags, ...curated.tags])
       : cleanExistingTags.length > 0
-        ? cleanExistingTags
-        : normalizeTags([...deriveTopicTags(topics), ...deriveBadgeTags(badges)], { maxTags: 5 });
+        ? normalizeTags([...nativeThemeTag, ...cleanExistingTags])
+        : normalizeTags([...nativeThemeTag, ...deriveTopicTags(topics), ...deriveBadgeTags(badges)], { maxTags: 5 });
     return {
       categories: explicitExistingCategories,
       tags: mergedTags,
@@ -697,12 +701,21 @@ export function inferPluginTaxonomy({
   }
 
   // Capability badge & identifier signals (gentle boosts, never overpowering explicit domain matches)
+  const hasNativeTheme = badges.includes('native-theme');
+  const hasScheduledAutomation = badges.includes('scheduled-automation');
   const hasMcpBadge = badges.includes('mcp-stdio') || badges.includes('mcp-remote');
   const isDeclarativeOnly = badges.includes('declarative-only');
   const hasHostEnhancement = badges.includes('host-enhancement');
   const hasHooks = badges.includes('lifecycle-hooks');
   const hasSidecar = badges.includes('sidecar-ui');
 
+  if (hasNativeTheme) {
+    bumpScore('ui-themes', 8);
+    matchedTags.unshift('native-theme');
+  }
+  if (hasScheduledAutomation) {
+    bumpScore('automation', 4);
+  }
   if (hasMcpBadge) {
     bumpScore('mcp-integrations', 2);
   }
@@ -742,6 +755,10 @@ export function inferPluginTaxonomy({
         inferredCategories.push(secondaryCat);
       }
     }
+  } else if (hasNativeTheme) {
+    inferredCategories = ['ui-themes'];
+  } else if (hasScheduledAutomation) {
+    inferredCategories = ['automation'];
   } else if (hasMcpBadge) {
     inferredCategories = ['mcp-integrations'];
   } else if (isDeclarativeOnly) {
@@ -758,7 +775,13 @@ export function inferPluginTaxonomy({
 
   const finalCategories = normalizeCategories(inferredCategories);
   const finalTags = normalizeTags(
-    [...cleanExistingTags, ...matchedTags, ...deriveTopicTags(topics), ...deriveBadgeTags(badges)],
+    [
+      ...(hasNativeTheme ? ['native-theme'] : []),
+      ...cleanExistingTags,
+      ...matchedTags,
+      ...deriveTopicTags(topics),
+      ...deriveBadgeTags(badges),
+    ],
     { stripExperimental: true, maxTags: 5 },
   );
   const nonOtherCats = finalCategories.filter((c) => c !== 'other');

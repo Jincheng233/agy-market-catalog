@@ -222,6 +222,8 @@ export function compileCatalogArtifacts({
         mcpRemoteDomains: [],
         hookEvents: [],
         hostEnhancementKind: [],
+        themesPreview: [],
+        reviewReasons: [],
       },
       ...(rec.status && rec.status !== 'active' ? { status: rec.status } : {}),
       ...(verData.lastEscalation || rec.lastEscalation

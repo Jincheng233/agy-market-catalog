@@ -101,6 +101,7 @@ export function computeFunctionalContentHash(scopedFiles) {
   const entries = iterScopedEntries(scopedFiles);
   if (entries.length === 0) return null;
 
+  const hasDotManifest = entries.some(([rawRel]) => normalizeRelPosix(rawRel) === '.antigravity-plugin/plugin.json');
   const hashedFiles = [];
   for (const [rawRel, rawVal] of entries) {
     const rel = normalizeRelPosix(rawRel);
@@ -108,14 +109,22 @@ export function computeFunctionalContentHash(scopedFiles) {
     const lower = rel.toLowerCase();
 
     const isManifest = rel === 'plugin.json' || rel === '.antigravity-plugin/plugin.json';
+    if (rel === 'plugin.json' && hasDotManifest) continue;
     const isJsonConfig =
       rel === 'agy-market.json' ||
       rel === 'mcp_config.json' ||
+      rel === 'mcp.json' ||
+      rel === 'com.google.antigravity/mcp_config.json' ||
       rel === 'hooks.json' ||
       rel === 'sidecars.json' ||
-      /^sidecars\/[^/]+\/sidecar\.json$/.test(rel);
+      /^sidecars\/[^/]+\/sidecar\.json$/.test(rel) ||
+      /^themes\/[^/]+\.json$/i.test(rel);
     const isMarkdownComponent =
-      /^skills\/.+\.md$/i.test(rel) || /^rules\/[^/]+\.md$/i.test(rel) || /^agents\/[^/]+\.md$/i.test(rel);
+      /^skills\/.+\.md$/i.test(rel) ||
+      /\/SKILL\.md$/.test(rel) ||
+      /^rules\/[^/]+\.md$/i.test(rel) ||
+      /^agents\/[^/]+\.md$/i.test(rel) ||
+      /^agents\/[^/]+\/agent\.md$/i.test(rel);
     const isRuntimeCode = FUNCTIONAL_CODE_RE.test(lower) && !NON_RUNTIME_TEST_RE.test(lower);
 
     if (!isManifest && !isJsonConfig && !isMarkdownComponent && !isRuntimeCode) continue;
@@ -223,7 +232,11 @@ export function computePluginFingerprint(scopedFiles, meta = {}) {
     if (skillMatch) {
       shingleSet.add(`skill:${skillMatch[1].toLowerCase()}`);
       textParts.push(toUtf8(rawVal).slice(0, 6000));
-    } else if (/^rules\/[^/]+\.md$/i.test(rel) || /^agents\/[^/]+\.md$/i.test(rel)) {
+    } else if (
+      /^rules\/[^/]+\.md$/i.test(rel) ||
+      /^agents\/[^/]+\.md$/i.test(rel) ||
+      /^agents\/[^/]+\/agent\.md$/i.test(rel)
+    ) {
       textParts.push(toUtf8(rawVal).slice(0, 4000));
     } else if (/^(?:docs\/)?readme(?:[._-][a-z-]+)?\.md$/i.test(rel)) {
       textParts.push(toUtf8(rawVal).slice(0, 4096));

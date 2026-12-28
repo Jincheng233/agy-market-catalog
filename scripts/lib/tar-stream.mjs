@@ -11,7 +11,7 @@ export const MAX_RETAINED_BINARY_ASSET_BYTES = 4 * 1024 * 1024; // 4 MB
 const RETAINED_TEXT_OR_CODE_EXT_RE =
   /\.(?:json|jsonc|md|markdown|yml|yaml|mjs|cjs|js|ts|tsx|jsx|py|sh|ps1|cmd|bat|go|rs|txt)$/i;
 const RETAINED_SPECIAL_BASENAME_RE =
-  /^(?:plugin\.json|agy-market\.json|package\.json|mcp_config\.json|hooks\.json|sidecars\.json|sidecar\.json|skill\.md|readme.*|license.*|copying.*)$/i;
+  /^(?:plugin\.json|agy-market\.json|package\.json|mcp_config\.json|mcp\.json|hooks\.json|sidecars\.json|sidecar\.json|skill\.md|agent\.md|readme.*|license.*|copying.*)$/i;
 
 /**
  * Determines whether an archive entry's full Buffer payload needs to be retained in memory
@@ -311,7 +311,12 @@ function finalizeTarInspection({
   let finalOmittedPaths = omittedBinaryPaths;
   let strippedRoot = '';
 
-  if (stripSingleTopDir && !rawFiles.has('plugin.json') && rawFiles.size > 0) {
+  if (
+    stripSingleTopDir &&
+    !rawFiles.has('plugin.json') &&
+    !rawFiles.has('.antigravity-plugin/plugin.json') &&
+    rawFiles.size > 0
+  ) {
     const firstSegments = new Set();
     let allNested = true;
     for (const p of rawFiles.keys()) {

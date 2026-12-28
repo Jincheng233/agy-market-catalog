@@ -2,6 +2,7 @@
 
 import { scoreAntigravityAuthenticity } from './lib/authenticity-scorer.mjs';
 import {
+  AGENT_PLUGINS_SCHEMA_RE,
   AGY_MARKET_JSON_ALLOWED_KEYS,
   ALLOWED_CATEGORIES,
   CANONICAL_NAME_RE,
@@ -40,7 +41,7 @@ const EN_README_CANDIDATES = [
   'docs/README.en.md',
 ];
 
-const DEFAULT_README_CANDIDATES = ['README.md'];
+const DEFAULT_README_CANDIDATES = ['README.md', '.antigravity-plugin/README.md'];
 
 export function containsChineseCjk(text) {
   return CJK_HAN_RE.test(String(text || ''));
@@ -228,6 +229,7 @@ export function hasAntigravityAffinity({ rawManifest = null, readmes = null, aff
     if (typeof rawManifest.$schema === 'string') parts.push(rawManifest.$schema);
     if (typeof rawManifest.name === 'string') parts.push(rawManifest.name);
     if (typeof rawManifest.displayName === 'string') parts.push(rawManifest.displayName);
+    if (typeof rawManifest.display_name === 'string') parts.push(rawManifest.display_name);
     if (typeof rawManifest.description === 'string') parts.push(rawManifest.description);
     if (Array.isArray(rawManifest.keywords)) {
       parts.push(rawManifest.keywords.filter((k) => typeof k === 'string').join(' '));
@@ -282,6 +284,49 @@ export function validatePluginManifestObject(
       throw new Error('ERR_PLUGIN_JSON_DESCRIPTION: "description" is required in plugin.json');
     }
 
+    if (manifest.displayName !== undefined && (typeof manifest.displayName !== 'string' || !manifest.displayName.trim())) {
+      throw new Error('ERR_PLUGIN_JSON_DISPLAY_NAME: "displayName" must be a non-empty string');
+    }
+
+    if (manifest.disabled !== undefined && typeof manifest.disabled !== 'boolean') {
+      throw new Error('ERR_PLUGIN_JSON_DISABLED: "disabled" must be a boolean');
+    }
+
+    if (manifest.author !== undefined) {
+      if (typeof manifest.author === 'string') {
+        if (!manifest.author.trim()) {
+          throw new Error('ERR_PLUGIN_JSON_AUTHOR: "author" string must be non-empty');
+        }
+      } else if (manifest.author && typeof manifest.author === 'object' && !Array.isArray(manifest.author)) {
+        const allowedAuthorKeys = new Set(['name', 'email', 'url']);
+        for (const ak of Object.keys(manifest.author)) {
+          if (!allowedAuthorKeys.has(ak) || typeof manifest.author[ak] !== 'string') {
+            throw new Error(`ERR_PLUGIN_JSON_AUTHOR: Invalid author field "${ak}" in plugin.json`);
+          }
+        }
+      } else {
+        throw new Error('ERR_PLUGIN_JSON_AUTHOR: "author" must be a string or { name, email, url } object');
+      }
+    }
+
+    if (manifest.homepage !== undefined && (typeof manifest.homepage !== 'string' || !manifest.homepage.trim())) {
+      throw new Error('ERR_PLUGIN_JSON_HOMEPAGE: "homepage" must be a non-empty string');
+    }
+
+    if (manifest.repository !== undefined) {
+      if (typeof manifest.repository === 'string') {
+        if (!manifest.repository.trim()) {
+          throw new Error('ERR_PLUGIN_JSON_REPOSITORY: "repository" string must be non-empty');
+        }
+      } else if (manifest.repository && typeof manifest.repository === 'object' && !Array.isArray(manifest.repository)) {
+        if (typeof manifest.repository.url !== 'string' || !manifest.repository.url.trim()) {
+          throw new Error('ERR_PLUGIN_JSON_REPOSITORY: "repository.url" must be a non-empty string');
+        }
+      } else {
+        throw new Error('ERR_PLUGIN_JSON_REPOSITORY: "repository" must be a string or { type, url } object');
+      }
+    }
+
     if (manifest.version !== undefined && !parseSemver(manifest.version)) {
       throw new Error(`ERR_PLUGIN_JSON_VERSION: "${manifest.version}" is not a valid SemVer string`);
     }
@@ -320,7 +365,9 @@ export function validatePluginManifestObject(
             typeof s !== 'string' ||
             !s.trim() ||
             s.startsWith('/') ||
-            s.includes('..'),
+            s.startsWith('\\') ||
+            /^[A-Za-z]:/.test(s) ||
+            s.replace(/\\/g, '/').split('/').includes('..'),
         )
       ) {
         throw new Error('ERR_PLUGIN_JSON_SKILLS: "skills" must be a relative directory string or array of relative directory strings');
@@ -340,9 +387,12 @@ export function validatePluginManifestObject(
 
     if (
       manifest.extensions !== undefined &&
-      (!manifest.extensions || typeof manifest.extensions !== 'object' || Array.isArray(manifest.extensions))
+      (!manifest.extensions ||
+        typeof manifest.extensions !== 'object' ||
+        Array.isArray(manifest.extensions) ||
+        Object.values(manifest.extensions).some((v) => !v || typeof v !== 'object' || Array.isArray(v)))
     ) {
-      throw new Error('ERR_PLUGIN_JSON_EXTENSIONS: "extensions" must be an object');
+      throw new Error('ERR_PLUGIN_JSON_EXTENSIONS: "extensions" must be an object mapping namespaces to objects');
     }
 
     return manifest;
@@ -371,7 +421,11 @@ export function validatePluginManifestObject(
   clean.name = normalizedName;
 
   if (typeof clean.displayName !== 'string' || !clean.displayName.trim()) {
-    delete clean.displayName;
+    if (typeof manifest.display_name === 'string' && manifest.display_name.trim()) {
+      clean.displayName = manifest.display_name.trim();
+    } else {
+      delete clean.displayName;
+    }
   } else {
     clean.displayName = clean.displayName.trim();
   }
@@ -414,20 +468,57 @@ export function validatePluginManifestObject(
     }
   }
 
-  if (clean.suggestedPrompts !== undefined) {
-    if (!Array.isArray(clean.suggestedPrompts)) {
-      delete clean.suggestedPrompts;
+  const rawPromptsSource =
+    Array.isArray(clean.suggestedPrompts) && clean.suggestedPrompts.some((s) => typeof s === 'string' && s.trim())
+      ? clean.suggestedPrompts
+      : Array.isArray(manifest.suggested_prompts)
+        ? manifest.suggested_prompts
+        : null;
+  if (rawPromptsSource) {
+    const sanitizedPrompts = rawPromptsSource
+      .map((s) => (typeof s === 'string' ? s.trim() : ''))
+      .filter(Boolean)
+      .slice(0, 3);
+    if (sanitizedPrompts.length > 0) {
+      clean.suggestedPrompts = sanitizedPrompts;
     } else {
-      const sanitizedPrompts = clean.suggestedPrompts
-        .map((s) => (typeof s === 'string' ? s.trim() : ''))
-        .filter(Boolean)
-        .slice(0, 3);
-      if (sanitizedPrompts.length > 0) {
-        clean.suggestedPrompts = sanitizedPrompts;
-      } else {
-        delete clean.suggestedPrompts;
-      }
+      delete clean.suggestedPrompts;
     }
+  } else {
+    delete clean.suggestedPrompts;
+  }
+
+  if (clean.$schema !== undefined && (typeof clean.$schema !== 'string' || !clean.$schema.trim())) {
+    delete clean.$schema;
+  }
+  if (clean.skills !== undefined) {
+    const rawSkills = Array.isArray(clean.skills) ? clean.skills : [clean.skills];
+    const safeSkills = rawSkills
+      .map((s) => (typeof s === 'string' ? s.trim() : ''))
+      .filter((s) => s && !s.startsWith('/') && !/^[A-Za-z]:/.test(s) && !s.replace(/\\/g, '/').split('/').includes('..'));
+    if (safeSkills.length === 0) {
+      delete clean.skills;
+    } else {
+      clean.skills = Array.isArray(clean.skills) ? safeSkills : safeSkills[0];
+    }
+  }
+  if (clean.license !== undefined && typeof clean.license !== 'string') {
+    delete clean.license;
+  }
+  if (clean.keywords !== undefined) {
+    if (Array.isArray(clean.keywords)) {
+      const safeKeywords = clean.keywords.filter((k) => typeof k === 'string' && k.trim());
+      if (safeKeywords.length > 0) clean.keywords = safeKeywords;
+      else delete clean.keywords;
+    } else {
+      delete clean.keywords;
+    }
+  }
+  if (
+    clean.extensions !== undefined &&
+    (!clean.extensions || typeof clean.extensions !== 'object' || Array.isArray(clean.extensions))
+  ) {
+    delete clean.extensions;
   }
 
   if (clean.homepage !== undefined && (typeof clean.homepage !== 'string' || !clean.homepage.trim())) {
@@ -605,14 +696,25 @@ function collectSidecarEntriesForPrebuiltCheck(scopedFiles) {
   return collected;
 }
 
-function hasLocalNodeRuntimeEntrypoint(scopedFiles) {
+function hasLocalNodeRuntimeEntrypoint(scopedFiles, manifest = null) {
   for (const { parsed } of collectSidecarEntriesForPrebuiltCheck(scopedFiles)) {
     const cmdBase = String(parsed?.command || '').trim().split(/[\\/]/).pop() || '';
     if (NODE_RUNNER_RE.test(cmdBase)) return true;
   }
-  if (scopedFiles.has('mcp_config.json')) {
+  const isAgentPluginsManifest = Boolean(
+    typeof manifest?.$schema === 'string' && AGENT_PLUGINS_SCHEMA_RE.test(manifest.$schema),
+  );
+  const mcpFilesToCheck = [];
+  if (isAgentPluginsManifest && scopedFiles.has('mcp.json')) {
+    mcpFilesToCheck.push('mcp.json');
+  } else if (scopedFiles.has('mcp_config.json')) {
+    mcpFilesToCheck.push('mcp_config.json');
+  } else if (scopedFiles.has('mcp.json')) {
+    mcpFilesToCheck.push('mcp.json');
+  }
+  for (const mcpFile of mcpFilesToCheck) {
     try {
-      const parsed = parseJsonc(scopedFiles.get('mcp_config.json').toString('utf8'));
+      const parsed = parseJsonc(scopedFiles.get(mcpFile).toString('utf8'));
       const serversObj = parsed?.mcpServers && typeof parsed.mcpServers === 'object' ? parsed.mcpServers : {};
       for (const cfg of Object.values(serversObj)) {
         const cmdBase = String(cfg?.command || '').trim().split(/[\\/]/).pop() || '';
@@ -628,7 +730,7 @@ function hasLocalNodeRuntimeEntrypoint(scopedFiles) {
       const visit = (node) => {
         if (!node || typeof node !== 'object') return false;
         if (Array.isArray(node)) return node.some(visit);
-        if (typeof node.command === 'string' && /^(?:node|agy-node)(?:\.exe)?\s+/i.test(node.command.trim())) {
+        if (typeof node.command === 'string' && /^(?:node|agy-node)(?:\.exe)?(?:\s+|$)/i.test(node.command.trim())) {
           return true;
         }
         return Object.values(node).some(visit);
@@ -641,7 +743,7 @@ function hasLocalNodeRuntimeEntrypoint(scopedFiles) {
   return false;
 }
 
-export function verifySelfContainedPrebuiltFiles(scopedFiles, packageJson = null) {
+export function verifySelfContainedPrebuiltFiles(scopedFiles, packageJson = null, manifest = null) {
   for (const { baseDir, parsed } of collectSidecarEntriesForPrebuiltCheck(scopedFiles)) {
     const prefix = baseDir && baseDir !== '.' ? `${baseDir}/` : '';
     const backendScript = findSidecarBackendScript(parsed, baseDir, scopedFiles);
@@ -694,7 +796,7 @@ export function verifySelfContainedPrebuiltFiles(scopedFiles, packageJson = null
     packageJson?.dependencies && typeof packageJson.dependencies === 'object'
       ? Object.keys(packageJson.dependencies)
       : [];
-  if (deps.length > 0 && hasLocalNodeRuntimeEntrypoint(scopedFiles)) {
+  if (deps.length > 0 && hasLocalNodeRuntimeEntrypoint(scopedFiles, manifest)) {
     let hasBundledNodeModules = false;
     for (const k of scopedFiles.keys()) {
       if (k.startsWith('node_modules/') || k.includes('/node_modules/')) {
@@ -890,10 +992,11 @@ export function validatePluginTarball(
   const scopedFiles = extractPluginRootFiles(tarInfo.files, normRoot);
   const scopedFileSizes = extractPluginRootFileSizes(tarInfo.fileSizes, normRoot);
 
-  const manifestPath = scopedFiles.has('plugin.json')
-    ? 'plugin.json'
-    : scopedFiles.has('.antigravity-plugin/plugin.json')
-      ? '.antigravity-plugin/plugin.json'
+  // Official Antigravity precedence: `.antigravity-plugin/plugin.json` takes precedence over root `plugin.json`.
+  const manifestPath = scopedFiles.has('.antigravity-plugin/plugin.json')
+    ? '.antigravity-plugin/plugin.json'
+    : scopedFiles.has('plugin.json')
+      ? 'plugin.json'
       : null;
 
   if (!manifestPath) {
@@ -956,8 +1059,12 @@ export function validatePluginTarball(
     }
   }
 
-  // 4-Layer static capability & safety scan (4 hard security red lines ALWAYS enforced)
-  const { capabilities, components } = scanPluginCapabilities(scopedFiles, { pluginName: manifest.name });
+  // 4-Layer static capability & safety scan (hard security red lines ALWAYS enforced)
+  const { capabilities, components } = scanPluginCapabilities(scopedFiles, {
+    pluginName: manifest.name,
+    fileSizes: scopedFileSizes,
+    manifest,
+  });
 
   const { readmeMarkdown, readmeZhMarkdown, readmeEnMarkdown } = extractLocalizedReadmes(scopedFiles, tarInfo.files);
   const scopedReadme = decodeReadmeBuffer(findMarkdownInMap(scopedFiles, DEFAULT_README_CANDIDATES));
@@ -1007,7 +1114,7 @@ export function validatePluginTarball(
     }
     if (!signals.hasAnyComponent) {
       throw new Error(
-        'ERR_NOT_ANTIGRAVITY_PLUGIN: Archive does not contain any valid Antigravity component (skills, agents, rules, hooks.json, mcp_config.json, sidecars, or host-enhancement scripts)',
+        'ERR_NOT_ANTIGRAVITY_PLUGIN: Archive does not contain any valid Antigravity component (skills, agents, rules, themes, hooks.json, mcp_config.json/mcp.json, sidecars, or host-enhancement scripts)',
       );
     }
     if (
@@ -1048,7 +1155,7 @@ export function validatePluginTarball(
   }
 
   if (requireSelfContained) {
-    verifySelfContainedPrebuiltFiles(scopedFiles, packageJson);
+    verifySelfContainedPrebuiltFiles(scopedFiles, packageJson, manifest);
   }
 
   const structuralMeta = computeStructuralMeta({

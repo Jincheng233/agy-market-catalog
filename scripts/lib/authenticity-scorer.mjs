@@ -7,6 +7,7 @@
 // and computes calibrated P(AGY | x) = sigmoid(w0 + sum w_i * phi_i(x)).
 
 import {
+  AGENT_PLUGINS_SCHEMA_RE,
   normalizeRelPosix,
   parseJsonc,
   PLUGIN_JSON_ALLOWED_KEYS,
@@ -42,6 +43,8 @@ export const BENIGN_LENIENT_MANIFEST_KEYS = new Set([
   'keywords',
   'compatibility',
   'main',
+  'display_name',
+  'suggested_prompts',
 ]);
 
 // Claude Code plugin.json nests component paths/maps directly inside plugin.json;
@@ -206,11 +209,75 @@ export function isHeterogeneousHostManifest(rawManifest) {
   return false;
 }
 
-function inspectScopedFilesDetails(scopedFiles) {
+function extractAuthCustomSkillDirs(rawManifest, isAgentPluginsSchema) {
+  if (isAgentPluginsSchema || !rawManifest || rawManifest.skills === undefined) return [];
+  const rawList = Array.isArray(rawManifest.skills) ? rawManifest.skills : [rawManifest.skills];
+  const dirs = [];
+  for (const s of rawList) {
+    if (typeof s !== 'string') continue;
+    const trimmed = s.trim();
+    if (!trimmed) continue;
+    const slashNorm = trimmed.replace(/\\/g, '/');
+    if (slashNorm.startsWith('/') || /^[A-Za-z]:/.test(slashNorm) || slashNorm.split('/').includes('..')) continue;
+    const norm = normalizeRelPosix(slashNorm);
+    if (norm && norm !== 'skills') dirs.push(norm);
+  }
+  return [...new Set(dirs)];
+}
+
+function isCustomSkillPath(rel, customDirs) {
+  if (!rel.endsWith('/SKILL.md') || customDirs.length === 0) return false;
+  for (const dir of customDirs) {
+    if (dir === '.') {
+      if (/^[^/]+\/SKILL\.md$/.test(rel) && !rel.startsWith('skills/')) return true;
+      continue;
+    }
+    if (rel === `${dir}/SKILL.md`) return true;
+    if (rel.startsWith(`${dir}/`) && /^[^/]+\/SKILL\.md$/.test(rel.slice(dir.length + 1))) return true;
+  }
+  return false;
+}
+
+function isValidThemeJsonObject(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const hasSeeds = Boolean(
+    parsed.seeds && typeof parsed.seeds === 'object' && !Array.isArray(parsed.seeds) && Object.keys(parsed.seeds).length > 0,
+  );
+  const hasWallpapers = Boolean(
+    parsed.wallpapers &&
+      typeof parsed.wallpapers === 'object' &&
+      !Array.isArray(parsed.wallpapers) &&
+      Object.keys(parsed.wallpapers).length > 0,
+  );
+  return hasSeeds || hasWallpapers;
+}
+
+function isPortableMcpJsonObject(parsed, isAgentPluginsSchema) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  if (isAgentPluginsSchema) return Boolean(parsed.mcpServers && typeof parsed.mcpServers === 'object');
+  if (typeof parsed.$schema === 'string' && AGENT_PLUGINS_SCHEMA_RE.test(parsed.$schema)) {
+    return Boolean(parsed.mcpServers && typeof parsed.mcpServers === 'object');
+  }
+  if (!parsed.mcpServers || typeof parsed.mcpServers !== 'object' || Array.isArray(parsed.mcpServers)) return false;
+  return Object.values(parsed.mcpServers).some(
+    (cfg) =>
+      cfg &&
+      typeof cfg === 'object' &&
+      (cfg.type === 'stdio' || cfg.type === 'streamable-http' || cfg.type === 'http' || cfg.type === 'sse'),
+  );
+}
+
+function inspectScopedFilesDetails(scopedFiles, rawManifest = null) {
+  const isAgentPluginsSchema = Boolean(
+    typeof rawManifest?.$schema === 'string' && AGENT_PLUGINS_SCHEMA_RE.test(rawManifest.$schema),
+  );
+  const customSkillDirs = extractAuthCustomSkillDirs(rawManifest, isAgentPluginsSchema);
   const info = {
     hasScopedFiles: Boolean(scopedFiles && scopedFiles.size > 0),
     hasSidecar: false,
+    hasNativeTheme: false,
     hasMcpConfig: false,
+    hasAgyMcpOverlay: false,
     hasDotMcpJson: false,
     hasHooksJson: false,
     hooksJsonEvents: [],
@@ -242,8 +309,31 @@ function inspectScopedFilesDetails(scopedFiles) {
     if (/^sidecars\/[^/]+\/sidecar\.json$/.test(rel) || rel === 'sidecars.json') {
       info.hasSidecar = true;
     }
+    if (/^themes\/[^/]+\.json$/i.test(rel)) {
+      try {
+        const parsedTheme = parseJsonc(toUtf8(rawBuf));
+        if (isValidThemeJsonObject(parsedTheme)) {
+          info.hasNativeTheme = true;
+        }
+      } catch {
+        /* ignore malformed theme JSON */
+      }
+    }
     if (rel === 'mcp_config.json') {
       info.hasMcpConfig = true;
+    }
+    if (rel === 'mcp.json') {
+      try {
+        const parsedMcp = parseJsonc(toUtf8(rawBuf));
+        if (isPortableMcpJsonObject(parsedMcp, isAgentPluginsSchema)) {
+          info.hasMcpConfig = true;
+        }
+      } catch {
+        /* ignore malformed mcp.json */
+      }
+    }
+    if (rel === 'com.google.antigravity/mcp_config.json') {
+      info.hasAgyMcpOverlay = true;
     }
     if (lower === '.mcp.json') {
       info.hasDotMcpJson = true;
@@ -290,10 +380,10 @@ function inspectScopedFilesDetails(scopedFiles) {
     if (lower === 'claude.md') hasClaudeMd = true;
     if (lower === 'agents.md' || lower === 'rules/agents.md') hasAgentsMd = true;
 
-    const isSkillMd = /^skills\/[^/]+\/SKILL\.md$/.test(rel);
+    const isSkillMd = /^skills\/[^/]+\/SKILL\.md$/.test(rel) || isCustomSkillPath(rel, customSkillDirs);
     const isRuleMd = /^rules\/[^/]+\.md$/i.test(rel);
-    const isAgentMd = /^agents\/[^/]+\.md$/i.test(rel);
-    const isReadme = /^(?:docs\/)?readme(?:[._-][a-z-]+)?\.md$/i.test(rel);
+    const isAgentMd = /^agents\/[^/]+\.md$/i.test(rel) || /^agents\/[^/]+\/agent\.md$/i.test(rel);
+    const isReadme = /^(?:docs\/|\.antigravity-plugin\/)?readme(?:[._-][a-z-]+)?\.md$/i.test(rel);
     const isCode = /\.(?:mjs|cjs|js|ts|py|sh|ps1)$/i.test(rel);
 
     if (isSkillMd) info.hasSkills = true;
@@ -350,11 +440,25 @@ export function scoreAntigravityAuthenticity({
   const badges = Array.isArray(capabilities?.badges) ? capabilities.badges : [];
   const capHookEvents = Array.isArray(capabilities?.hookEvents) ? capabilities.hookEvents : [];
   const compSignals = components?.signals || {};
-  const fileInfo = inspectScopedFilesDetails(scopedFiles);
+  const fileInfo = inspectScopedFilesDetails(scopedFiles, rawManifest);
 
-  const hasSidecar = Boolean(compSignals.hasSidecar || badges.includes('sidecar-ui') || fileInfo.hasSidecar);
+  const hasSidecar = Boolean(
+    compSignals.hasSidecar ||
+      compSignals.hasScheduledAutomation ||
+      badges.includes('sidecar-ui') ||
+      badges.includes('scheduled-automation') ||
+      fileInfo.hasSidecar,
+  );
+  const hasNativeTheme = Boolean(
+    compSignals.hasNativeTheme || badges.includes('native-theme') || fileInfo.hasNativeTheme,
+  );
   const hasMcp = Boolean(
-    compSignals.hasMcp || badges.includes('mcp-stdio') || badges.includes('mcp-remote') || fileInfo.hasMcpConfig,
+    compSignals.hasMcp ||
+      compSignals.hasMcpApp ||
+      badges.includes('mcp-stdio') ||
+      badges.includes('mcp-remote') ||
+      badges.includes('mcp-app') ||
+      fileInfo.hasMcpConfig,
   );
   const hasCompanion = Boolean(companion && typeof companion === 'object');
   const hasSkill = Boolean(compSignals.hasSkill || fileInfo.hasSkills || badges.includes('declarative-only'));
@@ -381,8 +485,9 @@ export function scoreAntigravityAuthenticity({
 
   const hasAnyComponent = Boolean(
     compSignals.hasAnyComponent !== undefined
-      ? compSignals.hasAnyComponent || hasHostEnhancement
+      ? compSignals.hasAnyComponent || hasHostEnhancement || hasNativeTheme
       : hasSidecar ||
+          hasNativeTheme ||
           hasMcp ||
           hasSkill ||
           hasRule ||
@@ -456,6 +561,7 @@ export function scoreAntigravityAuthenticity({
   if (
     fileInfo.hasScopedFiles &&
     !hasSidecar &&
+    !hasNativeTheme &&
     !hasMcp &&
     validAgyHooks.length === 0 &&
     (hasSkill || hasRule || hasAgent) &&
@@ -473,6 +579,7 @@ export function scoreAntigravityAuthenticity({
   const manifestText = [
     rawManifest?.name || '',
     rawManifest?.displayName || '',
+    rawManifest?.display_name || '',
     rawManifest?.description || '',
   ]
     .filter((s) => typeof s === 'string' && s.trim())
@@ -542,9 +649,22 @@ export function scoreAntigravityAuthenticity({
   // Tier-1 Antigravity-Exclusive Structural Signals
   if (typeof rawManifest?.$schema === 'string' && AGY_SCHEMA_RE.test(rawManifest.$schema)) {
     addPos('agy_schema', 5.0, true);
+  } else if (typeof rawManifest?.$schema === 'string' && AGENT_PLUGINS_SCHEMA_RE.test(rawManifest.$schema)) {
+    addPos('agent_plugins_schema', 2.4);
+    if (
+      rawManifest?.extensions &&
+      typeof rawManifest.extensions === 'object' &&
+      !Array.isArray(rawManifest.extensions) &&
+      Object.prototype.hasOwnProperty.call(rawManifest.extensions, 'com.google.antigravity')
+    ) {
+      addPos('agy_extension_namespace', 3.5, true);
+    }
   }
   if (hasSidecar) {
     addPos('sidecar_ui', 4.5, true);
+  }
+  if (hasNativeTheme) {
+    addPos('native_theme', 4.5, true);
   }
   if (hasCompanion) {
     addPos('agy_market_companion', 4.5, true);
@@ -555,14 +675,23 @@ export function scoreAntigravityAuthenticity({
   ) {
     addPos('antigravity_plugin_dir', 3.5, true);
   }
+  if (fileInfo.hasAgyMcpOverlay) {
+    addPos('agy_mcp_overlay', 3.5, true);
+  }
   if (hasRuntimeUri) {
     addPos('agy_runtime_uri', 2.8, true);
   }
+  const effectiveSuggestedPrompts =
+    Array.isArray(rawManifest?.suggestedPrompts) && rawManifest.suggestedPrompts.length > 0
+      ? rawManifest.suggestedPrompts
+      : Array.isArray(rawManifest?.suggested_prompts)
+        ? rawManifest.suggested_prompts
+        : null;
   if (
-    Array.isArray(rawManifest?.suggestedPrompts) &&
-    rawManifest.suggestedPrompts.length >= 1 &&
-    rawManifest.suggestedPrompts.length <= 3 &&
-    rawManifest.suggestedPrompts.every((s) => typeof s === 'string' && s.trim().length > 0)
+    effectiveSuggestedPrompts &&
+    effectiveSuggestedPrompts.length >= 1 &&
+    effectiveSuggestedPrompts.length <= 3 &&
+    effectiveSuggestedPrompts.every((s) => typeof s === 'string' && s.trim().length > 0)
   ) {
     addPos('suggested_prompts', 2.4, true);
   }
@@ -737,9 +866,13 @@ function hasDirectPluginComponents(rootDir, filesMap) {
       /^skills\/[^/]+\/SKILL\.md$/.test(sub) ||
       /^rules\/[^/]+\.md$/i.test(sub) ||
       /^agents\/[^/]+\.md$/i.test(sub) ||
+      /^agents\/[^/]+\/agent\.md$/i.test(sub) ||
+      /^themes\/[^/]+\.json$/i.test(sub) ||
       /^sidecars\/[^/]+\/sidecar\.json$/.test(sub) ||
       sub === 'sidecars.json' ||
       sub === 'mcp_config.json' ||
+      sub === 'mcp.json' ||
+      sub === 'com.google.antigravity/mcp_config.json' ||
       sub === 'hooks.json'
     ) {
       return true;
@@ -796,7 +929,7 @@ export function pruneNestedCandidateRoots(candidateRoots, filesMap = null, { isM
   const finalRoots = [];
   for (const dir of kept) {
     const prefix = dir === '.' ? '' : `${dir}/`;
-    const mBuf = filesMap.get(`${prefix}plugin.json`) || filesMap.get(`${prefix}.antigravity-plugin/plugin.json`);
+    const mBuf = filesMap.get(`${prefix}.antigravity-plugin/plugin.json`) || filesMap.get(`${prefix}plugin.json`);
     let sig = '';
     if (mBuf) {
       try {

@@ -35,25 +35,27 @@ Follow these 4 steps to submit one small YAML file and unlock lifetime zero-PR r
 
 ### Step 1: Prepare Your Plugin Repository & `plugin.json`
 
-A standard Antigravity plugin repository uses the following layout (include only the directories your plugin needs; the manifest may live at `plugin.json` or `.antigravity-plugin/plugin.json`):
+A standard Antigravity plugin repository uses the following layout (include only the directories your plugin needs; when both `.antigravity-plugin/plugin.json` and root `plugin.json` exist at the same `pluginRoot`, **`.antigravity-plugin/plugin.json` takes precedence** matching Antigravity's official loader):
 
 ```text
 my-agy-plugin/
-├── plugin.json                        # [Required] Strict 10-field manifest (also supports .antigravity-plugin/plugin.json)
+├── plugin.json                        # [Required] Official v1 15-field manifest (.antigravity-plugin/plugin.json takes precedence over root plugin.json)
 ├── assets/
 │   └── logo.svg                       # [Recommended] Plugin icon (relative path inside package, <= 2 MB)
 ├── README.md                          # [Recommended] Primary documentation
 ├── README.zh-CN.md                    # [Optional] Simplified Chinese README for bilingual users
 ├── agy-market.json                    # [Optional] Companion manifest (categories, tags, preservePaths, etc.)
-├── skills/<skill-name>/SKILL.md       # [Optional] Declarative skills
+├── themes/<theme-id>.json             # [Optional] Native UI theme definitions (JSONC <= 64 KiB, up to 32; relative SVG/WebP/PNG/JPG wallpapers)
+├── skills/<skill-name>/SKILL.md       # [Optional] Declarative skills (also supports custom relative dirs in plugin.json.skills)
 ├── rules/*.md                         # [Optional] Global rules (<= 24,000 bytes per file)
-├── agents/*.md                        # [Optional] Custom subagents
-├── sidecars/<id>/sidecar.json         # [Optional] Sidebar UI view
-├── mcp_config.json                    # [Optional] Local Stdio or remote HTTPS MCP servers
-└── hooks.json                         # [Optional] Lifecycle hooks
+├── agents/<name>.md                   # [Optional] Custom subagents (also supports agents/<name>/agent.md directory layout)
+├── sidecars/<id>/sidecar.json         # [Optional] Sidebar UI view or `"builtin": "schedule"` scheduled automation
+├── mcp_config.json                    # [Optional] Local Stdio or remote HTTPS MCP servers (including MCP Apps)
+├── mcp.json                           # [Optional] Agent Plugins 1.0.0 / 1.1.0 portable MCP config (+ optional com.google.antigravity/mcp_config.json overlay)
+└── hooks.json                         # [Optional] Lifecycle hooks (supports native named hook groups and Agent Plugins 1.1.0 portable hooks)
 ```
 
-#### 1.1 Author `plugin.json` (Strict 10-Field Allowlist)
+#### 1.1 Author `plugin.json` (Official v1 15-Field Allowlist)
 
 Antigravity silently strips unknown top-level keys, and the catalog gate strictly validates that **`plugin.json` (or `.antigravity-plugin/plugin.json`) contains ONLY the official v1 15 keys (including `$schema`, `skills`, `license`, `keywords`, `extensions`)** (any extra key triggers `ERR_PLUGIN_JSON_UNKNOWN_KEY`):
 
@@ -156,11 +158,16 @@ AGY Market downloads GitHub Release archives directly and verifies `sha256` dige
 2. **Sidebar UI Plugins (`sidecars/<id>/sidecar.json`)**:
    - **Pre-build frontend assets before packaging** so every HTML view path in `sidecar.json` (`ui_config.views[].path`, e.g., `sidecars/<id>/index.html`) exists inside the release tarball (`ERR_UNBUILT_SOURCE_ARCHIVE` otherwise).
    - If your backend relies only on Node.js `>= 22` built-in APIs, pack it directly; if it uses third-party npm runtime packages, bundle them (e.g., with esbuild/rollup) or include slim runtime artifacts in `.tar.gz` (clients **never** run `npm install`).
-3. **MCP Server Plugins (`mcp_config.json` — Python / Rust / Go / Node / Remote HTTPS)**:
+3. **MCP Server Plugins (`mcp_config.json` / Agent Plugins 1.0.0 & 1.1.0 `mcp.json` — Python / Rust / Go / Node / Remote HTTPS / MCP Apps)**:
    - **Local Stdio MCP**: Bundle runnable scripts or precompiled binaries inside `.tar.gz` (any language supported, zero npm needed).
    - **Remote HTTPS MCP**: Specify `serverUrl` / `url` / `httpUrl` (`https://...`); the catalog surfaces target domains transparently.
+   - **Agent Plugins 1.0.0 / 1.1.0 Portable Packages**: When `plugin.json` declares an `https://agent-plugins.org/schemas/1.{0,1}.0/` `$schema`, the catalog supports root `mcp.json`, optional `com.google.antigravity/mcp_config.json` overlays, and 1.1.0 portable `hooks.json` (including `UserPromptSubmit`).
+   - **MCP Apps & Host Review Triggers**: MCP plugins using `text/html;profile=mcp-app`, `ui://`, or `com.google.antigravity/ui` emit the `mcp-app` badge. Plugins declaring MCP `variables` or Sidecar `agent_permissions` / `arguments` record `capabilities.reviewReasons` so clients can guide users to review and enable them in **Plugins > Installed**.
    - **Avoid Generic MCP Keys**: Antigravity namespaces servers globally as `<plugin>_<server>`, and the gate blocks **12 bare generic server keys**:
      `search`, `db`, `database`, `filesystem`, `fs`, `fetch`, `http`, `git`, `shell`, `default`, `server`, `mcp`. Use distinct keys (e.g., `fast`, `context`, `myplugin_core`).
+4. **Native Theme Plugins (`themes/*.json`) & Scheduled Automations (`"builtin": "schedule"`)**:
+   - **`themes/<id>.json`**: Supports JSONC (`<= 64 KiB` per file, up to `32` themes sorted by `id`), emits `native-theme`, extracts swatch previews, and auto-classifies into `ui-themes`. Wallpaper `src` paths must be relative inside the package (never `https://`, `/`, `..`, or `.gif`), with `.svg <= 512 KiB` (strict XXE/XSS check) and `.webp`/`.png`/`.jpg`/`.jpeg <= 4 MiB`.
+   - **Scheduled Automations**: Sidecars declaring `"builtin": "schedule"` emit `scheduled-automation` (or both `sidecar-ui` and `scheduled-automation` if a web UI is also provided).
 
 #### 2.2 Packaging & Publishing Commands
 
