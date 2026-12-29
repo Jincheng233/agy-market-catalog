@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-29T07:39:39.869Z",
+  "updatedAt": "2026-12-29T20:27:36.131Z",
   "aggregators": [
     {
       "id": "devicenul__lotr-agy-theme",
@@ -9,7 +9,7 @@
       "files": [
         "README.md"
       ],
-      "validLinkCount": 11
+      "validLinkCount": 12
     }
   ]
 }
