@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-29T07:39:39.869Z",
+  "aggregators": [
+    {
+      "id": "devicenul__lotr-agy-theme",
+      "repo": "devicenul/lotr-agy-theme",
+      "kind": "awesome-list",
+      "files": [
+        "README.md"
+      ],
+      "validLinkCount": 11
+    }
+  ]
+}
