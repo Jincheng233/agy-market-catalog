@@ -103942,6 +103942,92 @@
       ]
     },
     {
+      "id": "smilucifer__agy-auto-title",
+      "canonicalName": "auto-title",
+      "scopedName": "smilucifer--auto-title",
+      "forceScopedInstall": true,
+      "displayName": "Auto Title",
+      "description": {
+        "zh": "让 Google Antigravity 左侧会话标题随对话演进自动更新为简洁中文，且永不覆盖手动改名。",
+        "en": "Lightweight Stop-hook + headless Sidecar plugin that keeps Antigravity conversation titles synced in concise Chinese as topics evolve, with manual-edit protection."
+      },
+      "version": "0.2.0",
+      "gitTag": "v0.2.0",
+      "commitSha": "ca2fbfe01639af8e93f95441b513043bc5850296",
+      "repository": {
+        "url": "https://github.com/Smilucifer/agy-auto-title",
+        "repositoryId": 1514550142,
+        "ownerId": 9275340,
+        "stars": 0,
+        "pluginRoot": ".",
+        "pushedAt": "2026-12-29T02:23:00Z"
+      },
+      "distribution": {
+        "tarballUrl": "https://github.com/Smilucifer/agy-auto-title/archive/ca2fbfe01639af8e93f95441b513043bc5850296.tar.gz",
+        "sha256": "258492d4b64013651a7b053d9c2c64fe718dd89b36bdac915a3e30647cd69cb9",
+        "sizeBytes": 22539,
+        "npmMirrorPkg": null,
+        "preservePaths": []
+      },
+      "media": {
+        "iconUrl": "https://azwosile.github.io/agy-market-catalog/icons/smilucifer__agy-auto-title.svg",
+        "screenshots": []
+      },
+      "taxonomy": {
+        "categories": [
+          "productivity",
+          "automation"
+        ],
+        "tags": [
+          "auto-title",
+          "conversation",
+          "chinese",
+          "sidecar",
+          "hooks"
+        ],
+        "platforms": [
+          "win32",
+          "darwin",
+          "linux"
+        ],
+        "taxonomyVersion": 2
+      },
+      "capabilities": {
+        "badges": [
+          "sidecar-ui",
+          "lifecycle-hooks"
+        ],
+        "rulesEstimatedTokens": 0,
+        "mcpServers": [],
+        "mcpRemoteDomains": [],
+        "hookEvents": [
+          "Stop"
+        ],
+        "hostEnhancementKind": [],
+        "themesPreview": [],
+        "reviewReasons": [
+          "local-hooks"
+        ]
+      },
+      "capabilitySchemaVersion": 2,
+      "authenticity": {
+        "score": 1,
+        "compatTier": "native",
+        "scorerVersion": 1
+      },
+      "structuralMeta": {
+        "strictManifest": true,
+        "hasLicense": true,
+        "hasSuggestedPrompts": false,
+        "hasCompanion": true,
+        "hasCiTests": true
+      },
+      "discoverySources": [
+        "cli-repo"
+      ],
+      "updatedAt": "2026-12-29T02:23:01Z"
+    },
+    {
       "id": "software-factory-plugin__software-factory-plugin",
       "canonicalName": "software-factory",
       "scopedName": "software-factory-plugin--software-factory",
@@ -132587,6 +132673,12 @@
       "zhBytes": 0,
       "enBytes": 623,
       "isBilingual": false
+    },
+    "smilucifer__agy-auto-title": {
+      "defaultBytes": 8151,
+      "zhBytes": 8151,
+      "enBytes": 4126,
+      "isBilingual": true
     },
     "software-factory-plugin__software-factory-plugin": {
       "defaultBytes": 15241,
