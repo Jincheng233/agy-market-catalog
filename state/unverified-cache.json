@@ -113368,6 +113368,104 @@
       "updatedAt": "2026-12-29T02:23:01Z"
     },
     {
+      "id": "smilucifer__agy-prime-memory",
+      "canonicalName": "prime-memory",
+      "scopedName": "smilucifer--prime-memory",
+      "forceScopedInstall": true,
+      "displayName": "Prime Memory",
+      "description": {
+        "zh": "Google Antigravity 的 L0–L3 分层长期记忆插件 + 跨会话全文检索 + 角色卡系统 + 交互式 MCP App 工作台",
+        "en": "L0-L3 tiered long-term memory plugin for Google Antigravity — runs standalone out of the box (SQLite WAL + FTS5 + optional local/remote vector embeddings) and automatically shares an existing dsh-prime-memory store, with automatic lifecycle hooks, cross-session search, character persona cards (Soul), and an interactive MCP App workbench."
+      },
+      "version": "0.3.0",
+      "gitTag": "v0.3.0",
+      "commitSha": "e6eb8d2cafd34bde0758bd37f33bd3f2c7040ccb",
+      "repository": {
+        "url": "https://github.com/Smilucifer/agy-prime-memory",
+        "repositoryId": 1514550265,
+        "ownerId": 9275340,
+        "stars": 0,
+        "pluginRoot": ".",
+        "pushedAt": "2026-12-29T10:10:18Z"
+      },
+      "distribution": {
+        "tarballUrl": "https://github.com/Smilucifer/agy-prime-memory/archive/e6eb8d2cafd34bde0758bd37f33bd3f2c7040ccb.tar.gz",
+        "sha256": "9d881bc33d4f7a45c13b9c8ea1b8d62897f2672b0e840b13f32a57f9a80c4cd2",
+        "sizeBytes": 305005,
+        "npmMirrorPkg": null,
+        "preservePaths": [
+          "config.json",
+          "souls/**"
+        ]
+      },
+      "media": {
+        "iconUrl": "https://azwosile.github.io/agy-market-catalog/icons/smilucifer__agy-prime-memory.svg",
+        "screenshots": []
+      },
+      "taxonomy": {
+        "categories": [
+          "writing-knowledge",
+          "productivity"
+        ],
+        "tags": [
+          "memory",
+          "long-term-memory",
+          "sqlite",
+          "fts5",
+          "embedding",
+          "mcp-app",
+          "persona",
+          "sessions"
+        ],
+        "platforms": [
+          "win32",
+          "darwin",
+          "linux"
+        ],
+        "taxonomyVersion": 2
+      },
+      "capabilities": {
+        "badges": [
+          "global-rules",
+          "mcp-stdio",
+          "mcp-app",
+          "lifecycle-hooks"
+        ],
+        "rulesEstimatedTokens": 314,
+        "mcpServers": [
+          "prime-memory_prime-memory"
+        ],
+        "mcpRemoteDomains": [],
+        "hookEvents": [
+          "PreInvocation",
+          "SessionStart",
+          "Stop"
+        ],
+        "hostEnhancementKind": [],
+        "themesPreview": [],
+        "reviewReasons": [
+          "local-hooks"
+        ]
+      },
+      "capabilitySchemaVersion": 2,
+      "authenticity": {
+        "score": 1,
+        "compatTier": "native",
+        "scorerVersion": 1
+      },
+      "structuralMeta": {
+        "strictManifest": true,
+        "hasLicense": true,
+        "hasSuggestedPrompts": true,
+        "hasCompanion": true,
+        "hasCiTests": true
+      },
+      "discoverySources": [
+        "cli-repo"
+      ],
+      "updatedAt": "2026-12-29T10:10:18Z"
+    },
+    {
       "id": "software-factory-plugin__software-factory-plugin",
       "canonicalName": "software-factory",
       "scopedName": "software-factory-plugin--software-factory",
@@ -152650,6 +152748,12 @@
       "zhBytes": 8151,
       "enBytes": 4126,
       "isBilingual": true
+    },
+    "smilucifer__agy-prime-memory": {
+      "defaultBytes": 18895,
+      "zhBytes": 18895,
+      "enBytes": 0,
+      "isBilingual": false
     },
     "software-factory-plugin__software-factory-plugin": {
       "defaultBytes": 15241,
