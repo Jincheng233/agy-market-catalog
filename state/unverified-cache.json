@@ -91930,6 +91930,89 @@
       "updatedAt": "2026-11-09T12:34:46Z"
     },
     {
+      "id": "qinslake__agy-plugin-zh",
+      "canonicalName": "agy-plugin-zh",
+      "scopedName": "qinslake--agy-plugin-zh",
+      "forceScopedInstall": true,
+      "displayName": "插件页汉化 · Plugin ZH",
+      "description": {
+        "zh": "自动将 Antigravity 插件页面（插件市场、已安装列表与插件详情）的英文内容翻译为简体中文，内置精校词典、本地持久化缓存与免费在线翻译兜底，支持一键切换原文。",
+        "en": "自动将 Antigravity 插件页面（插件市场、已安装列表与插件详情）的英文内容翻译为简体中文，内置精校词典、本地持久化缓存与免费在线翻译兜底，支持一键切换原文。"
+      },
+      "version": "1.0.1",
+      "gitTag": "v1.0.1",
+      "commitSha": "d55d7e7a6cc375aaca85b82874897586ac92ae15",
+      "repository": {
+        "url": "https://github.com/qinslake/agy-plugin-zh",
+        "repositoryId": 1516014616,
+        "ownerId": 374181383,
+        "stars": 1,
+        "pluginRoot": ".",
+        "pushedAt": "2026-12-29T03:29:35Z"
+      },
+      "distribution": {
+        "tarballUrl": "https://github.com/qinslake/agy-plugin-zh/releases/download/v1.0.1/agy-plugin-zh.tar.gz",
+        "sha256": "a8f2e7cb84b4b9c5c05f3c0465001ab2d053363cd1f489e4daf2ea81a55c0e2f",
+        "sizeBytes": 37743,
+        "npmMirrorPkg": null,
+        "preservePaths": []
+      },
+      "media": {
+        "iconUrl": "https://azwosile.github.io/agy-market-catalog/icons/qinslake__agy-plugin-zh.svg",
+        "screenshots": []
+      },
+      "taxonomy": {
+        "categories": [
+          "productivity"
+        ],
+        "tags": [
+          "chinese",
+          "i18n",
+          "plugins",
+          "sidecar",
+          "cdp"
+        ],
+        "platforms": [
+          "win32",
+          "darwin",
+          "linux"
+        ],
+        "taxonomyVersion": 2
+      },
+      "capabilities": {
+        "badges": [
+          "sidecar-ui",
+          "host-enhancement"
+        ],
+        "rulesEstimatedTokens": 0,
+        "mcpServers": [],
+        "mcpRemoteDomains": [],
+        "hookEvents": [],
+        "hostEnhancementKind": [
+          "cdp"
+        ],
+        "themesPreview": [],
+        "reviewReasons": []
+      },
+      "capabilitySchemaVersion": 2,
+      "authenticity": {
+        "score": 1,
+        "compatTier": "native",
+        "scorerVersion": 1
+      },
+      "structuralMeta": {
+        "strictManifest": true,
+        "hasLicense": true,
+        "hasSuggestedPrompts": true,
+        "hasCompanion": true,
+        "hasCiTests": false
+      },
+      "discoverySources": [
+        "cli-repo"
+      ],
+      "updatedAt": "2026-12-29T03:29:36Z"
+    },
+    {
       "id": "qiudai0627__agy-usage--plugins-agy-usage",
       "canonicalName": "agy-usage",
       "scopedName": "qiudai0627--agy-usage",
@@ -131707,6 +131790,12 @@
       "zhBytes": 12386,
       "enBytes": 13322,
       "isBilingual": true
+    },
+    "qinslake__agy-plugin-zh": {
+      "defaultBytes": 6115,
+      "zhBytes": 6115,
+      "enBytes": 0,
+      "isBilingual": false
     },
     "qiudai0627__agy-usage--plugins-agy-usage": {
       "defaultBytes": 1919,
